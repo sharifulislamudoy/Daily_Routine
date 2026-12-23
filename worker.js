@@ -33,7 +33,8 @@ const ROUTINE = [
   ["খেলা", "other", [FRI], "08:00", "10:00", {}],
   ["আড্ডা / ফ্রি টাইম", "adda", [FRI], "16:30", "22:00", { stop: 1 }],
 ];
-const MAKEUP = { dows: [SUN, WED], start: 795, end: 855 }; // রবি ও বুধ ১:১৫–২:১৫
+// মেকআপ ক্লাস খোঁজার নিয়ম: সকাল ৮:৩০ থেকে রাত ১০:৪০-এর মধ্যে, সামনের ১০ দিনে
+const SLOT = { from: 510, to: 1360, days: 10, show: 4 };
 
 const KIND = {
   tuition: { icon: "📚", label: "টিউশন", track: true },
@@ -46,9 +47,11 @@ const KIND = {
 // track: true হলে আগে মনে করায়, হিসাব রাখে, উত্তর না দিলে আবার নক করে
 
 const DAYS = ["রবিবার", "সোমবার", "মঙ্গলবার", "বুধবার", "বৃহস্পতিবার", "শুক্রবার", "শনিবার"];
+const MONTHS = ["জানুয়ারি", "ফেব্রুয়ারি", "মার্চ", "এপ্রিল", "মে", "জুন", "জুলাই", "আগস্ট", "সেপ্টেম্বর", "অক্টোবর", "নভেম্বর", "ডিসেম্বর"];
+const KEEP_DAYS = 400; // এত দিনের হিসাব রাখে
 const NAG_GAP = 10, MAX_NAGS = 3;
-const B = { today: "📅 আজ", tomorrow: "📆 কাল", week: "🗓 সপ্তাহ", edit: "✏️ রুটিন বদল", add: "➕ নতুন কাজ", report: "📊 রিপোর্ট", settings: "⚙️ সেটিংস" };
-const KEYBOARD = { keyboard: [[B.today, B.tomorrow, B.week], [B.edit, B.add], [B.report, B.settings]], resize_keyboard: true, is_persistent: true };
+const B = { today: "📅 আজ", tomorrow: "📆 কাল", week: "🗓 সপ্তাহ", edit: "✏️ রুটিন বদল", add: "➕ নতুন কাজ", month: "🧾 মাসের হিসাব", makeup: "🔁 মেকআপ", report: "📊 রিপোর্ট", settings: "⚙️ সেটিংস" };
+const KEYBOARD = { keyboard: [[B.today, B.tomorrow, B.week], [B.edit, B.add], [B.month, B.makeup], [B.report, B.settings]], resize_keyboard: true, is_persistent: true };
 
 // ───────────── সময় আর লেখার সাহায্যকারী ─────────────
 const bn = (x) => String(x).replace(/\d/g, (d) => "০১২৩৪৫৬৭৮৯"[d]);
@@ -69,6 +72,7 @@ function fmt(min) {
   return `${p} ${bn(h % 12 || 12)}:${bn(String(m).padStart(2, "0"))}`;
 }
 const range = (t) => `${fmt(t.start)} – ${fmt(t.end)}`;
+const short = (date) => `${bn(+date.slice(8))}/${bn(+date.slice(5, 7))}`;
 const dayTitle = (date) => `${DAYS[dowOf(date)]}, ${bn(+date.slice(8))}/${bn(+date.slice(5, 7))}`;
 
 const T_RE = /(সকাল|দুপুর|বিকেল|বিকাল|সন্ধ্যা|রাত)?\s*(\d{1,2})(?:[:.](\d{2}))?\s*(?:টা(?:য়|য়)?)?\s*(am|pm)?/iu;
@@ -132,6 +136,8 @@ const hookSecret = (env) => sha("hook:" + env.SETUP_KEY + ":" + env.BOT_TOKEN);
 // ───────────── ডাটাবেস ─────────────
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)`,
+  // কোন বাদ যাওয়া ক্লাসের মেকআপ কবে; mk_id NULL মানে "মেকআপ লাগবে না"
+  `CREATE TABLE IF NOT EXISTS makeups (date TEXT, task_id INTEGER, slot TEXT, mk_id INTEGER, PRIMARY KEY (date, task_id))`,
   // dow থাকলে প্রতি সপ্তাহে, date থাকলে শুধু ওই তারিখে
   `CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, kind TEXT, dow INTEGER, date TEXT,
      start INTEGER, "end" INTEGER, travel INTEGER DEFAULT 0, note TEXT DEFAULT '', stop INTEGER DEFAULT 0)`,
@@ -148,6 +154,10 @@ const delS = (env, k) => run(env, `DELETE FROM settings WHERE k=?`, k);
 async function settings(env) {
   const s = { lead: "30", morning: "420", night: "1375" };
   for (const r of await all(env, `SELECT k,v FROM settings`)) s[r.k] = r.v;
+  if (s.schema !== "2") { // কোড আপডেটের পর নতুন টেবিল নিজেই বানায়, আবার setup লাগে না
+    await env.DB.batch(SCHEMA.map((x) => env.DB.prepare(x)));
+    await setS(env, "schema", s.schema = "2");
+  }
   return s;
 }
 
@@ -177,6 +187,7 @@ const ensureState = (env, date, t) =>
 async function setStatus(env, date, t, status) {
   await ensureState(env, date, t);
   await run(env, `UPDATE state SET status=? WHERE date=? AND task_id=?`, status, date, t.id);
+  if (status !== "skip") await cancelMakeup(env, date, t.id); // ক্লাস হলে মেকআপের দরকার নেই
 }
 
 // ───────────── প্রতি মিনিটের কাজ ─────────────
@@ -241,11 +252,14 @@ export async function tick(env) {
   }
 
   if (min >= +s.night) await daily(env, s, "night_sent", date, async () => {
-    let r = await say(env, chat, await nightText(env, date, tasks, off));
+    const ask = !off && tasks.some((t) => t.kind === "tuition" && !t.status);
+    const r = await say(env, chat, await nightText(env, date, tasks, off), ask ? [[btn("✏️ কোনটা পড়িয়েছি বলে দিই", "pd", date)]] : null);
+    if (r.ok && addDays(date, 1).endsWith("-01")) await say(env, chat, ...(await monthReport(env, date.slice(0, 7))));
     if (r.ok && dowOf(date) === FRI) await say(env, chat, await weekReport(env, date));
-    await run(env, `DELETE FROM state WHERE date<?`, addDays(date, -60));
-    await run(env, `DELETE FROM overrides WHERE date<?`, addDays(date, -60));
-    await run(env, `DELETE FROM tasks WHERE date<?`, addDays(date, -60));
+    await run(env, `DELETE FROM state WHERE date<?`, addDays(date, -KEEP_DAYS));
+    await run(env, `DELETE FROM makeups WHERE date<?`, addDays(date, -KEEP_DAYS));
+    await run(env, `DELETE FROM overrides WHERE date<?`, addDays(date, -KEEP_DAYS));
+    await run(env, `DELETE FROM tasks WHERE date<?`, addDays(date, -KEEP_DAYS));
     return r;
   });
 }
@@ -276,6 +290,8 @@ async function nightText(env, date, tasks, off) {
     if (none.length) out += `\n❔ উত্তর দাওনি: ${none.map((t) => esc(t.name)).join(", ")}`;
     if (done.length === tr.length) out += "\n\n🏆 সবগুলো শেষ, দারুণ!";
   }
+  const owed = await owedMakeups(env, date);
+  if (owed.length) out += `\n\n🔁 মেকআপ বাকি: ${owed.map((x) => `${esc(base(x.name))} (${short(x.date)})`).join(", ")}`;
   const tm = addDays(date, 1), s = await settings(env);
   const first = (await dayTasks(env, tm)).find((t) => t.status !== "skip");
   if (s["off:" + tm]) out += "\n\nকাল ছুটি 🏖";
@@ -286,7 +302,7 @@ function stats(rows) {
   const m = {};
   for (const r of rows) {
     if (!KIND[r.kind]?.track || !(r.started || r.status)) continue;
-    const x = (m[r.name] ||= { kind: r.kind, done: 0, total: 0 });
+    const x = (m[base(r.name)] ||= { kind: r.kind, done: 0, total: 0 });
     x.total++; if (r.status === "done") x.done++;
   }
   const v = Object.values(m), total = v.reduce((a, x) => a + x.total, 0), done = v.reduce((a, x) => a + x.done, 0);
@@ -308,7 +324,7 @@ async function weekReport(env, date) {
     const miss = x.total - x.done;
     if (miss < 2 || miss / x.total < 0.4 || tips.length >= 3) continue;
     tips.push(`<b>${esc(n)}</b> ${bn(x.total)} বারের মধ্যে ${bn(miss)} বার হয়নি বা উত্তর দাওনি। ` +
-      (x.kind === "tuition" ? "সময়টা ঠিক আছে কিনা দেখো, না হলে মেকআপ স্লট (রবি/বুধ ১:১৫) ব্যবহার করো।" : "সময়টা একটু সরিয়ে বা ছোট করে দেখো।"));
+      (x.kind === "tuition" ? "সময়টা ঠিক আছে কিনা দেখো, আর 🔁 মেকআপ থেকে বাদ যাওয়া ক্লাসগুলো তুলে নাও।" : "সময়টা একটু সরিয়ে বা ছোট করে দেখো।"));
   }
   // সাপ্তাহিক রুটিনে কাজের মাঝে সবচেয়ে বড় ফাঁকা জায়গা
   const rows = await all(env, `SELECT * FROM tasks WHERE dow IS NOT NULL ORDER BY dow, start`);
@@ -331,38 +347,179 @@ async function clashText(env, date, t) {
   const c = (await dayTasks(env, date)).filter((x) => x.id !== t.id && x.status !== "skip" && overlaps(x, t));
   return c.length ? `\n\n⚠️ ${DAYS[dowOf(date)]} এর সাথে সময় মিলে যাচ্ছে: ${c.map((x) => `${esc(x.name)} (${range(x)})`).join(", ")}` : "";
 }
-async function makeupRows(env, date, t) {
-  const rows = [], s = await settings(env), today = clock().date;
-  const from = date > today ? date : today;
-  for (let i = 1; i <= 8 && rows.length < 2; i++) {
-    const d = addDays(from, i);
-    if (!MAKEUP.dows.includes(dowOf(d)) || s["off:" + d]) continue;
-    if ((await dayTasks(env, d)).some((x) => x.kind !== "rest" && x.status !== "skip" && overlaps(x, MAKEUP))) continue;
-    rows.push([btn(`➕ মেকআপ: ${dayTitle(d)}, ১:১৫`, "mk", date, t.id, d)]);
-  }
-  return rows;
-}
-async function addMakeup(env, date, id, slot) {
+// ───────────── মেকআপ ক্লাস ─────────────
+const base = (name) => name.replace(/ \(মেকআপ\)$/, "");
+const soft = (t) => t.kind === "rest" || t.kind === "adda"; // দরকারে এই সময়ে ক্লাস বসানো যায়
+const linkOf = async (env, date, id) => (await all(env, `SELECT * FROM makeups WHERE date=? AND task_id=?`, date, id))[0];
+
+// বাদ যাওয়া ক্লাসের তথ্য; কাজটা পরে রুটিন থেকে মুছে গেলেও হিসাব থেকে পাওয়া যায়
+async function missed(env, date, id) {
+  const st = (await all(env, `SELECT * FROM state WHERE date=? AND task_id=? AND status='skip'`, date, id))[0];
+  if (!st) return null;
   const t = await findTask(env, date, id);
-  if (!t) return "কাজটা আর রুটিনে নেই।";
-  const day = await dayTasks(env, slot);
-  if (day.some((x) => x.kind !== "rest" && x.status !== "skip" && overlaps(x, MAKEUP))) return "ওই স্লটে আগেই একটা কাজ আছে।";
-  const name = t.name.replace(/ \(মেকআপ\)$/, "") + " (মেকআপ)";
-  await run(env, `INSERT INTO tasks (name,kind,date,start,"end",travel,note) VALUES (?,?,?,?,?,?,?)`,
-    name, "tuition", slot, MAKEUP.start, MAKEUP.end, t.travel, t.note);
-  for (const r of day.filter((x) => x.kind === "rest" && overlaps(x, MAKEUP))) {
-    if (r.end > MAKEUP.end) await run(env, `INSERT OR REPLACE INTO overrides VALUES (?,?,?,?)`, slot, r.id, MAKEUP.end, r.end);
-    else await setStatus(env, slot, r, "skip");
+  return { id: +id, date, name: base(st.name), len: t ? t.end - t.start : 60, travel: t ? t.travel : 10, note: t?.note || "" };
+}
+const owedMakeups = (env, date) => all(env, `SELECT s.date, s.task_id, s.name FROM state s
+  LEFT JOIN makeups m ON m.date=s.date AND m.task_id=s.task_id
+  WHERE s.status='skip' AND s.kind='tuition' AND m.date IS NULL AND s.date>=? ORDER BY s.date`, addDays(date, -45));
+
+// এক দিনের ফাঁকা জায়গা: দোকান/ক্লাস/খেলার মাঝে, যাতায়াতের সময় বাদ দিয়ে
+export function openings(tasks, m) {
+  const hard = tasks.filter((t) => !soft(t) && t.status !== "skip"), out = [];
+  let from = SLOT.from;
+  const tryAt = (to) => {
+    for (const step of [15, 5]) {
+      const start = Math.ceil(from / step) * step;
+      if (start + m.len <= to) return out.push({ start, end: start + m.len });
+    }
+  };
+  for (const t of hard) {
+    const gap = Math.max(t.travel, m.travel);
+    tryAt(Math.min(SLOT.to, t.start - gap));
+    from = Math.max(from, t.end + gap);
   }
-  return `✅ মেকআপ যোগ হলো: <b>${esc(name)}</b>\n${dayTitle(slot)}, ${range(MAKEUP)}`;
+  tryAt(SLOT.to);
+  return out;
+}
+async function suggest(env, m) {
+  const s = await settings(env), today = clock().date, first = m.date > today ? m.date : today, out = [];
+  for (let i = 1; i <= SLOT.days; i++) {
+    const date = addDays(first, i);
+    if (s["off:" + date]) continue;
+    const tasks = await dayTasks(env, date);
+    const same = tasks.some((t) => t.kind === "tuition" && t.status !== "skip" && base(t.name) === m.name);
+    for (const o of openings(tasks, m)) {
+      const over = tasks.find((t) => soft(t) && t.status !== "skip" && overlaps(t, o));
+      out.push({ ...o, date, same, over });
+    }
+  }
+  // যেদিন ওর ক্লাস নেই সেই দিনগুলো আগে
+  return out.sort((a, b) => a.same - b.same).slice(0, SLOT.show);
+}
+async function makeupMenu(env, date, id) {
+  const m = await missed(env, date, id);
+  if (!m) return ["এই ক্লাসটা এখন আর বাদ দেওয়া নেই।", []];
+  const link = await linkOf(env, date, id), title = `❌ <b>${esc(m.name)}</b>: ${dayTitle(date)}-এর ক্লাস বাদ`;
+  if (link) return [title + (link.mk_id ? `\n\n🔁 মেকআপ রাখা আছে: <b>${dayTitle(link.slot)}</b>` : "\n\nমেকআপ লাগবে না বলেছ।"),
+    [[btn("🔄 মেকআপের সময় বদলাও", "mx", date, id)]]];
+  const list = await suggest(env, m);
+  const rows = list.map((o) => [btn(`${dayTitle(o.date)} · ${fmt(o.start)}${o.same ? " (ওই দিন ক্লাসও আছে)" : o.over ? ` (${KIND[o.over.kind].label} থেকে)` : ""}`, "mk", date, id, o.date, o.start)]);
+  rows.push([btn("🕒 অন্য দিন / সময় দেব", "mc", date, id)], [btn("🚫 মেকআপ লাগবে না", "mw", date, id)]);
+  return [`${title}\n\n` + (list.length ? "💡 কবে পড়াবে? তোমার রুটিনে এই সময়গুলো ফাঁকা:" : "সামনের ১০ দিনে ফাঁকা সময় পেলাম না। নিজে সময় দিতে পারো।"), rows];
+}
+// ক্লাস বসলে বিশ্রাম/আড্ডা যতটুকু বাঁচে ততটুকু রাখি, ১৫ মিনিটের কম হলে ওই দিন বাদ
+async function trimSoft(env, date, c) {
+  for (const r of (await dayTasks(env, date)).filter((x) => soft(x) && x.status !== "skip" && overlaps(x, c))) {
+    const before = c.start - r.start, after = r.end - c.end;
+    if (Math.max(before, after) < 15) await setStatus(env, date, r, "skip");
+    else await run(env, `INSERT OR REPLACE INTO overrides VALUES (?,?,?,?)`, date, r.id, ...(after >= before ? [c.end, r.end] : [r.start, c.start]));
+  }
+}
+async function addMakeup(env, date, id, slot, start, end, force) {
+  const m = await missed(env, date, id);
+  if (!m) return "এই ক্লাসটা এখন আর বাদ দেওয়া নেই।";
+  if (await linkOf(env, date, id)) return "এই ক্লাসের মেকআপ আগেই ঠিক করা আছে।";
+  const now = clock(), c = { id: -1, start, end: end ?? start + m.len };
+  if (slot < now.date || (slot === now.date && start <= now.min)) return "ওই সময়টা পার হয়ে গেছে।";
+  const clash = (await dayTasks(env, slot)).filter((x) => !soft(x) && x.status !== "skip" && overlaps(x, c));
+  if (clash.length && !force) return "ওই সময়ে এখন অন্য কাজ আছে। 🔁 মেকআপ থেকে আবার সময় বেছে নাও।";
+  const name = m.name + " (মেকআপ)";
+  const mk = (await all(env, `INSERT INTO tasks (name,kind,date,start,"end",travel,note) VALUES (?,?,?,?,?,?,?) RETURNING id`,
+    name, "tuition", slot, c.start, c.end, m.travel, m.note))[0].id;
+  await run(env, `INSERT OR REPLACE INTO makeups VALUES (?,?,?,?)`, date, +id, slot, mk);
+  await trimSoft(env, slot, c);
+  return `✅ মেকআপ ঠিক হলো: <b>${esc(m.name)}</b>\n📅 ${dayTitle(slot)}\n🕒 ${range(c)}\n\nওই দিন আগে থেকেই মনে করিয়ে দেব।` +
+    (clash.length ? `\n\n⚠️ সময় মিলে যাচ্ছে: ${clash.map((x) => `${esc(x.name)} (${range(x)})`).join(", ")}` : "");
+}
+async function cancelMakeup(env, date, id) {
+  const link = await linkOf(env, date, id);
+  if (!link) return;
+  await run(env, `DELETE FROM makeups WHERE date=? AND task_id=?`, date, id);
+  if (!link.mk_id) return;
+  const mk = await findTask(env, link.slot, link.mk_id);
+  if (mk && !mk.status) { await run(env, `DELETE FROM tasks WHERE id=?`, mk.id); await dropped(env, link.slot, mk.id); }
+}
+// একটা এক-দিনের ক্লাস উঠে গেলে ওই দিনের বিশ্রাম/আড্ডা আগের জায়গায় ফেরাই
+async function dropped(env, date, id) {
+  await run(env, `DELETE FROM makeups WHERE mk_id=?`, id);
+  await run(env, `DELETE FROM state WHERE date=? AND task_id=? AND status IS NULL`, date, id);
+  const day = await dayTasks(env, date);
+  for (const t of day.filter(soft)) {
+    await run(env, `DELETE FROM overrides WHERE date=? AND task_id=?`, date, t.id);
+    await run(env, `UPDATE state SET status=NULL WHERE date=? AND task_id=? AND status='skip'`, date, t.id);
+  }
+  for (const c of day.filter((t) => t.once && t.kind === "tuition" && t.status !== "skip")) await trimSoft(env, date, c);
+}
+async function owedMenu(env) {
+  const { date } = clock(), owed = await owedMakeups(env, date);
+  const next = await all(env, `SELECT m.date, m.task_id, m.slot, t.name, t.start FROM makeups m JOIN tasks t ON t.id=m.mk_id WHERE m.slot>=? ORDER BY m.slot, t.start`, date);
+  let out = "🔁 <b>মেকআপ ক্লাস</b>\n";
+  out += next.length ? "\n<b>ঠিক করা আছে:</b>\n" + next.map((x) => `📚 ${esc(base(x.name))}: ${dayTitle(x.slot)}, ${fmt(x.start)}`).join("\n") + "\n" : "";
+  out += owed.length ? "\n<b>এখনো বাকি:</b> কোনটার সময় ঠিক করবে?" : "\nকোনো মেকআপ বাকি নেই 👍";
+  return [out, [...owed.slice(-20).map((x) => [btn(`❌ ${base(x.name)} · ${dayTitle(x.date)}`, "mm", x.date, x.task_id)]),
+    ...next.map((x) => [btn(`🔄 ${base(x.name)} · ${dayTitle(x.slot)}`, "mm", x.date, x.task_id)])]];
 }
 
-function dayPicker() {
+// ───────────── মাসের হিসাব ─────────────
+const monthTitle = (ym) => `${MONTHS[+ym.slice(5) - 1]} ${bn(ym.slice(0, 4))}`;
+const shiftMonth = (ym, n) => new Date(Date.UTC(+ym.slice(0, 4), +ym.slice(5) - 1 + n, 1)).toISOString().slice(0, 7);
+async function monthReport(env, ym) {
+  const today = clock().date, cur = today.slice(0, 7);
+  const rows = await all(env, `SELECT s.*, m.slot, m.mk_id, m.date AS linked, k.status AS mk_status FROM state s
+    LEFT JOIN makeups m ON m.date=s.date AND m.task_id=s.task_id
+    LEFT JOIN state k ON k.task_id=m.mk_id AND k.date=m.slot
+    WHERE s.kind='tuition' AND s.date>=? AND s.date<=? ORDER BY s.date`, ym + "-01", ym + "-31");
+  const people = {};
+  const get = (n) => (people[n] ||= { done: [], skip: [], none: [], extra: 0 });
+  if (ym === cur) for (const t of await all(env, `SELECT name FROM tasks WHERE kind='tuition' AND dow IS NOT NULL ORDER BY start`)) get(base(t.name));
+  for (const x of rows) {
+    const p = get(base(x.name)), d = bn(+x.date.slice(8));
+    if (x.status === "done") { p.done.push(d); if (base(x.name) !== x.name) p.extra++; }
+    else if (x.status === "skip") p.skip.push(d + (x.mk_id ? ` (মেকআপ ${short(x.slot)}${x.mk_status === "done" ? " ✅" : ""})` : x.linked ? "" : " (মেকআপ বাকি)"));
+    else if (x.started && x.date < today) p.none.push(d);
+  }
+  const list = Object.entries(people), total = list.reduce((a, [, p]) => a + p.done.length, 0);
+  let out = `🧾 <b>${monthTitle(ym)}: কাকে কয়দিন পড়ালাম</b>\n\nমোট: <b>${bn(total)}টা ক্লাস</b>\n`;
+  for (const [n, p] of list) {
+    const days = new Set(p.done).size;
+    out += `\n📚 <b>${esc(n)}: ${bn(days)} দিন</b>` + (p.done.length > days ? ` (${bn(p.done.length)}টা ক্লাস)` : "") + (p.extra ? `, মেকআপ ${bn(p.extra)}টা সহ` : "");
+    if (p.done.length) out += `\n   ✅ তারিখ: ${[...new Set(p.done)].join(", ")}`;
+    if (p.skip.length) out += `\n   ❌ বাদ: ${p.skip.join(", ")}`;
+    if (p.none.length) out += `\n   ❔ উত্তর দাওনি: ${p.none.join(", ")}`;
+    out += "\n";
+  }
+  if (!list.length) out += "\nএই মাসের কোনো হিসাব নেই।\n";
+  if (list.some(([, p]) => p.none.length)) out += "\n❔ দেওয়া দিনগুলো গোনা হয়নি। নিচের বাটন দিয়ে ঠিক করে দাও।";
+  const nav = [btn(`◀️ ${monthTitle(shiftMonth(ym, -1))}`, "mon", shiftMonth(ym, -1))];
+  if (ym < cur) nav.push(btn(`${monthTitle(shiftMonth(ym, 1))} ▶️`, "mon", shiftMonth(ym, 1)));
+  return [out, [[btn("✏️ কোনো দিনের হিসাব ঠিক করো", "fix", ym)], nav]];
+}
+async function fixMenu(env, ym) {
+  const today = clock().date, rows = [];
+  const open = new Set((await all(env, `SELECT DISTINCT date FROM state WHERE kind='tuition' AND status IS NULL AND started=1 AND date>=? AND date<=?`, ym + "-01", ym + "-31")).map((x) => x.date));
+  for (let d = ym + "-01"; d.startsWith(ym) && d <= today; d = addDays(d, 1)) {
+    if ((+d.slice(8) - 1) % 7 === 0) rows.push([]);
+    rows[rows.length - 1].push(btn(bn(+d.slice(8)) + (open.has(d) ? "❔" : ""), "pd", d));
+  }
+  rows.push([btn("⬅️ পেছনে", "mon", ym)]);
+  return [`<b>${monthTitle(ym)}</b>\n\nকোন তারিখ? (❔ = উত্তর দেওয়া বাকি)`, rows];
+}
+async function pastDay(env, date) {
+  const seen = new Set(), list = [];
+  for (const t of await dayTasks(env, date)) if (t.kind === "tuition") { seen.add(t.id); list.push(t); }
+  for (const x of await all(env, `SELECT task_id AS id, name, status FROM state WHERE date=? AND kind='tuition' AND status IS NOT NULL`, date)) if (!seen.has(x.id)) list.push(x);
+  const rows = list.map((t) => [btn(`${t.status === "done" ? "✅" : t.status === "skip" ? "❌" : "❔"} ${t.name}`, "ps", date, t.id, "none"),
+    btn("পড়িয়েছি", "ps", date, t.id, "done"), btn("যাইনি", "ps", date, t.id, "skip")]);
+  rows.push([btn("➕ রুটিনের বাইরে কাউকে পড়িয়েছি", "pl", date)], [btn("⬅️ মাসের হিসাব", "mon", date.slice(0, 7))]);
+  return [`<b>${dayTitle(date)}</b>\n\nকাকে পড়িয়েছ? নামের উপর চাপলে উত্তর মুছে যাবে।`, rows];
+}
+
+function dayPicker(n = 7, to = (d) => ["day", d]) {
   const { date } = clock();
   const rows = [];
-  for (let i = 0; i < 7; i++) {
+  for (let i = 0; i < n; i++) {
     const d = addDays(date, i);
-    const b = btn((i === 0 ? "আজ · " : i === 1 ? "কাল · " : "") + dayTitle(d), "day", d);
+    const b = btn((i === 0 ? "আজ · " : i === 1 ? "কাল · " : "") + dayTitle(d), ...to(d));
     if (i % 2 === 0) rows.push([b]); else rows[rows.length - 1].push(b);
   }
   return rows;
@@ -459,6 +616,8 @@ async function onMessage(env, m) {
   if (text === B.today || text === "/today") return say(env, chat, dayText(date, await dayTasks(env, date), !!s["off:" + date]));
   if (text === B.tomorrow) { const d = addDays(date, 1); return say(env, chat, dayText(d, await dayTasks(env, d), !!s["off:" + d])); }
   if (text === B.week) return say(env, chat, await weekText(env));
+  if (text === B.month || text === "/month") return say(env, chat, ...(await monthReport(env, date.slice(0, 7))));
+  if (text === B.makeup) return say(env, chat, ...(await owedMenu(env)));
   if (text === B.report) return say(env, chat, await weekReport(env, date));
   if (text === B.settings) return say(env, chat, ...(await settingsMsg(env, s)));
   if (text === B.edit) return say(env, chat, "কোন দিনের রুটিন?", dayPicker());
@@ -477,7 +636,8 @@ async function onMessage(env, m) {
   if (p) {
     const r = parseRange(text, p.near);
     if (r.error) return say(env, chat, r.error);
-    const out = p.type === "time" ? await changeTime(env, p, r) : await addTask(env, p, r);
+    const out = p.type === "time" ? await changeTime(env, p, r)
+      : p.type === "makeup" ? await addMakeup(env, p.date, p.id, p.slot, r.start, r.end, true) : await addTask(env, p, r);
     if (!out) return say(env, chat, "কাজের নামটাও লেখো, যেমন: <code>আড্ডা 5:00pm-7:00pm</code>");
     await delS(env, "pending");
     return say(env, chat, out);
@@ -510,16 +670,50 @@ async function onCallback(env, c) {
       await edit(...taskMenu(date, { ...t, status: null }));
     } else if (what === "done" || what === "skip") {
       await setStatus(env, date, t, what);
-      const rows = what === "skip" && t.kind === "tuition" ? await makeupRows(env, date, t) : [];
-      rows.push([btn("↩️ ভুলে চেপেছি", "st", date, t.id, "undo")]);
-      await edit(`${what === "done" ? "✅ দারুণ!" : "❌ বাদ দেওয়া হলো"}\n\n${head(t)}` + (rows.length > 1 ? "\n\nমেকআপ ক্লাস রাখবে?" : ""), rows);
+      const undo = [btn("↩️ ভুলে চেপেছি", "st", date, t.id, "undo")];
+      if (what === "skip" && t.kind === "tuition") { const [text, rows] = await makeupMenu(env, date, t.id); await edit(text, [...rows, undo]); }
+      else await edit(`${what === "done" ? "✅ দারুণ!" : "❌ বাদ দেওয়া হলো"}\n\n${head(t)}`, [undo]);
     }
-  } else if (op === "mk") await edit(await addMakeup(env, a[0], a[1], a[2]));
+  } else if (op === "mk") await edit(await addMakeup(env, a[0], a[1], a[2], +a[3] || 795));
+  else if (op === "mm") await edit(...(await makeupMenu(env, a[0], a[1])));
+  else if (op === "mx") { await cancelMakeup(env, a[0], a[1]); await edit(...(await makeupMenu(env, a[0], a[1]))); }
+  else if (op === "mw") {
+    if (!(await linkOf(env, a[0], a[1]))) await run(env, `INSERT INTO makeups VALUES (?,?,NULL,NULL)`, a[0], +a[1]);
+    await edit("👌 ঠিক আছে, এই ক্লাসের মেকআপ লাগবে না।", [[btn("↩️ না, মেকআপ লাগবে", "mx", a[0], a[1])]]);
+  } else if (op === "mc") {
+    await edit("কোন দিন পড়াবে?", [...dayPicker(14, (d) => ["md", a[0], a[1], d]), [btn("⬅️ পেছনে", "mm", a[0], a[1])]]);
+  } else if (op === "md") {
+    const m = await missed(env, a[0], a[1]);
+    if (!m) await gone();
+    else await ask({ type: "makeup", date: a[0], id: +a[1], slot: a[2] }, `<b>${esc(m.name)}</b>, ${dayTitle(a[2])}\n\nকয়টা থেকে কয়টা? লিখে পাঠাও, যেমন:\n<code>5:00pm-6:00pm</code>`);
+  } else if (op === "mon") await edit(...(await monthReport(env, a[0])));
+  else if (op === "fix") await edit(...(await fixMenu(env, a[0])));
+  else if (op === "pd") await edit(...(await pastDay(env, a[0])));
+  else if (op === "ps") {
+    const [date, id, what] = a, t = (await findTask(env, date, id)) || (await all(env, `SELECT task_id AS id, name, kind FROM state WHERE date=? AND task_id=?`, date, id))[0];
+    if (t) await setStatus(env, date, t, what === "none" ? null : what);
+    if (what === "none" && date < clock().date) await run(env, `UPDATE state SET started=0 WHERE date=? AND task_id=?`, date, id);
+    if (what === "skip") toast = "🔁 মেকআপ বাটনে গিয়ে এর নতুন সময় ঠিক করতে পারবে।";
+    await edit(...(await pastDay(env, date)));
+  } else if (op === "pl") {
+    const st = await all(env, `SELECT MIN(id) AS id, name FROM tasks WHERE kind='tuition' AND dow IS NOT NULL GROUP BY name ORDER BY MIN(start)`);
+    await edit(`<b>${dayTitle(a[0])}</b>\n\nকাকে পড়িয়েছ?`, [...st.map((x) => [btn(x.name, "px", a[0], x.id)]), [btn("⬅️ পেছনে", "pd", a[0])]]);
+  } else if (op === "px") {
+    const t = (await all(env, `INSERT INTO tasks (name,kind,date,start,"end",travel) SELECT name,kind,?,start,"end",travel FROM tasks WHERE id=? RETURNING *`, a[0], a[1]))[0];
+    if (t) await setStatus(env, a[0], t, "done");
+    await edit(...(await pastDay(env, a[0])));
+  }
   else if (op === "day") await edit(...(await dayMenu(env, a[0])));
   else if (op === "t") { const t = await findTask(env, a[0], a[1]); await (t ? edit(...taskMenu(a[0], t)) : gone()); }
   else if (op === "off") {
     const k = "off:" + a[0];
+    // ছুটির দিনের ক্লাসগুলো "বাদ" ধরা হয়, যাতে মেকআপ আর মাসের হিসাবে আসে
+    for (const t of await dayTasks(env, a[0])) if (t.kind === "tuition") {
+      if (!s[k] && !t.status) await setStatus(env, a[0], t, "skip");
+      if (s[k] && t.status === "skip" && !(await linkOf(env, a[0], t.id))) await setStatus(env, a[0], t, null);
+    }
     if (s[k]) await delS(env, k); else await setS(env, k, 1);
+    if (!s[k]) toast = "🔁 মেকআপ বাটনে গিয়ে এই দিনের ক্লাসগুলোর নতুন সময় ঠিক করতে পারবে।";
     await edit(...(await dayMenu(env, a[0])));
   } else if (op === "tm") {
     const [scope, date, id] = a, t = await findTask(env, date, id);
@@ -541,6 +735,7 @@ async function onCallback(env, c) {
         await run(env, `DELETE FROM tasks WHERE id=?`, i);
         await run(env, `DELETE FROM overrides WHERE task_id=?`, i);
       }
+      if (t.once) await dropped(env, t.once, t.id);
       await edit(`🗑 মুছে দিয়েছি: <b>${esc(t.name)}</b>`);
     }
   } else if (op === "aw") {
