@@ -1,0 +1,598 @@
+// রুটিন বট: Telegram + Cloudflare Workers + D1 (সব ফ্রি প্ল্যানে চলে)
+// যা যা লাগবে:  Secret: BOT_TOKEN, SETUP_KEY | D1 binding: DB | Cron: * * * * *
+
+// ───────────── শুরুর রুটিন (প্রথমবার সেটআপে একবারই ডাটাবেসে ঢোকে) ─────────────
+// পরে বদলাতে হলে Telegram থেকেই বদলানো যায়, এখানে হাত দিতে হবে না।
+const SUN = 0, MON = 1, TUE = 2, WED = 3, THU = 4, FRI = 5, SAT = 6;
+const ROUTINE = [
+  // নাম, ধরন, দিন, শুরু, শেষ, { travel: যাতায়াত মিনিট, note, stop: শেষে কড়া স্টপ }
+  ["দোকান", "shop", [SAT, SUN, MON, TUE, WED, THU], "08:30", "13:00", { travel: 10 }],
+  ["ফামিদ", "tuition", [SAT, MON, TUE, THU], "13:15", "14:15", { travel: 10 }],
+  ["ইয়াম্মি", "tuition", [SAT, MON, WED], "14:30", "15:30", { travel: 10 }],
+  ["জুনায়েদ", "tuition", [SUN, TUE, THU, FRI], "15:15", "16:15", { note: "অনলাইন, বাসা থেকে" }],
+  ["সোহানা", "tuition", [SAT, SUN, TUE, THU], "19:15", "20:15", { travel: 10 }],
+  ["সাদাফ", "tuition", [SUN, MON, TUE, WED, THU], "20:30", "21:30", { travel: 10 }],
+  ["মুন", "tuition", [SAT, MON, WED], "21:40", "22:40", { travel: 10 }],
+
+  ["প্যাকেজিং (দোকান)", "shop", [SAT, SUN, TUE, THU], "16:30", "19:00",
+    { travel: 10, stop: 1, note: "৭:০০-এ কড়া স্টপ" }],
+  ["দোকানে টানা", "shop", [MON, WED], "16:30", "20:00",
+    { travel: 10, note: "প্যাকেজিং + দোকানের ১ ঘণ্টা" }],
+  ["দোকান (রাতের ১ ঘণ্টা)", "shop", [SAT], "20:25", "21:25",
+    { travel: 10, note: "বাকি প্যাকেজিং এখন শেষ করো" }],
+  ["দোকান (রাতের ১ ঘণ্টা)", "shop", [SUN, TUE, THU], "21:40", "22:40",
+    { travel: 10, note: "বাকি প্যাকেজিং এখন শেষ করো" }],
+
+  ["খাওয়া + বিশ্রাম", "rest", [SUN], "13:15", "15:15", {}],
+  ["খাওয়া + বিশ্রাম", "rest", [WED], "13:15", "14:15", {}],
+  ["খাওয়া + বিশ্রাম", "rest", [TUE, THU], "14:30", "15:15", {}],
+  ["খাওয়া + বিশ্রাম", "rest", [SAT, MON, WED], "15:30", "16:15", {}],
+  ["খাওয়া + বিশ্রাম", "rest", [FRI], "13:15", "15:15", {}],
+
+  // এই দুইটার আসল সময় PDF-এ ছিল না, আন্দাজে বসানো
+  ["খেলা", "other", [FRI], "08:00", "10:00", {}],
+  ["আড্ডা / ফ্রি টাইম", "adda", [FRI], "16:30", "22:00", { stop: 1 }],
+];
+const MAKEUP = { dows: [SUN, WED], start: 795, end: 855 }; // রবি ও বুধ ১:১৫–২:১৫
+
+const KIND = {
+  tuition: { icon: "📚", label: "টিউশন", track: true },
+  shop: { icon: "🏪", label: "দোকান", track: true },
+  study: { icon: "📖", label: "পড়া / স্কিল", track: true },
+  other: { icon: "🎯", label: "অন্য কাজ", track: true },
+  adda: { icon: "☕", label: "আড্ডা", track: false },
+  rest: { icon: "🍽", label: "বিশ্রাম", track: false },
+};
+// track: true হলে আগে মনে করায়, হিসাব রাখে, উত্তর না দিলে আবার নক করে
+
+const DAYS = ["রবিবার", "সোমবার", "মঙ্গলবার", "বুধবার", "বৃহস্পতিবার", "শুক্রবার", "শনিবার"];
+const NAG_GAP = 10, MAX_NAGS = 3;
+const B = { today: "📅 আজ", tomorrow: "📆 কাল", week: "🗓 সপ্তাহ", edit: "✏️ রুটিন বদল", add: "➕ নতুন কাজ", report: "📊 রিপোর্ট", settings: "⚙️ সেটিংস" };
+const KEYBOARD = { keyboard: [[B.today, B.tomorrow, B.week], [B.edit, B.add], [B.report, B.settings]], resize_keyboard: true, is_persistent: true };
+
+// ───────────── সময় আর লেখার সাহায্যকারী ─────────────
+const bn = (x) => String(x).replace(/\d/g, (d) => "০১২৩৪৫৬৭৮৯"[d]);
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const hm = (s) => { const [h, m] = s.split(":").map(Number); return h * 60 + m; };
+const isoOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+const addDays = (date, n) => isoOf(Date.parse(date) + n * 864e5);
+const dowOf = (date) => new Date(date + "T00:00:00Z").getUTCDay();
+const isDate = (s) => /^\d{4}-\d\d-\d\d$/.test(s);
+
+function clock() { // বাংলাদেশ সময় = UTC+6
+  const d = new Date(Date.now() + 6 * 36e5);
+  return { date: isoOf(d.getTime()), min: d.getUTCHours() * 60 + d.getUTCMinutes() };
+}
+function fmt(min) {
+  const h = Math.floor(min / 60) % 24, m = min % 60;
+  const p = h < 4 ? "রাত" : h < 12 ? "সকাল" : h < 15 ? "দুপুর" : h < 18 ? "বিকেল" : h < 20 ? "সন্ধ্যা" : "রাত";
+  return `${p} ${bn(h % 12 || 12)}:${bn(String(m).padStart(2, "0"))}`;
+}
+const range = (t) => `${fmt(t.start)} – ${fmt(t.end)}`;
+const dayTitle = (date) => `${DAYS[dowOf(date)]}, ${bn(+date.slice(8))}/${bn(+date.slice(5, 7))}`;
+
+const T_RE = /(সকাল|দুপুর|বিকেল|বিকাল|সন্ধ্যা|রাত)?\s*(\d{1,2})(?:[:.](\d{2}))?\s*(?:টা(?:য়|য়)?)?\s*(am|pm)?/iu;
+const RANGE_RE = new RegExp(T_RE.source + "\\s*(?:-|–|—|to|থেকে)\\s*" + T_RE.source + "\\s*$", "iu");
+
+function candidates(word, h, m, ap) { // সম্ভাব্য মিনিট; am/pm না বললে দুইটাই
+  h = +h; m = +(m || 0);
+  if (h > 24 || m > 59) return [];
+  if (h > 12 || h === 0) return [h * 60 + m];
+  const am = (h % 12) * 60 + m, pm = am + 720;
+  if (ap) return [/a/i.test(ap) ? am : pm];
+  if (word === "সকাল") return [am];
+  if (word === "দুপুর") return [h === 11 ? am : pm];
+  if (word === "রাত") return [h === 12 || h < 5 ? am : pm];
+  if (word) return [pm];
+  return [am, pm];
+}
+// "7:30pm-8:30pm", "সন্ধ্যা ৭:৩০ - ৮:৩০" → { start, end, name } বা { error }
+export function parseRange(text, near) {
+  const t = text.replace(/[০-৯]/g, (d) => "০১২৩৪৫৬৭৮৯".indexOf(d)).trim();
+  const r = RANGE_RE.exec(t);
+  if (!r) return { error: "সময়টা বুঝিনি। এভাবে লেখো: <code>7:30pm-8:30pm</code>" };
+  let s = candidates(r[1], r[2], r[3], r[4]);
+  if (s.length > 1 && r[8] && !r[5]) { // "7-8pm": শেষেরটা দেখে শুরু ঠিক করি
+    const e = candidates(null, r[6], r[7], r[8])[0];
+    const ok = s.filter((x) => x < e);
+    if (ok.length) s = [Math.max(...ok)];
+  }
+  if (s.length > 1) {
+    if (near == null) return { error: "সকাল না রাত বুঝিনি। am/pm দিয়ে লেখো: <code>7:30pm-8:30pm</code>" };
+    s.sort((a, b) => Math.abs(a - near) - Math.abs(b - near));
+  }
+  const start = s[0];
+  let ends = candidates(r[5], r[6], r[7], r[8]).map((x) => (x === 0 ? 1440 : x));
+  ends = ends.filter((x) => x > start).sort((a, b) => a - b);
+  if (start == null || !ends.length) return { error: "শেষের সময় শুরুর পরে আর রাত ১২টার মধ্যে হতে হবে।" };
+  return { start, end: ends[0], name: t.slice(0, r.index).replace(/[\s,:\-–—]+$/, "").trim() };
+}
+
+// ───────────── Telegram ─────────────
+async function tg(env, method, body) {
+  const r = await fetch(`${env.TG_API || "https://api.telegram.org"}/bot${env.BOT_TOKEN}/${method}`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const j = await r.json().catch(() => ({ ok: false, description: "HTTP " + r.status }));
+  if (!j.ok) console.log("telegram", method, j.description);
+  return j;
+}
+const say = (env, chat, text, rows, extra) => tg(env, "sendMessage", {
+  chat_id: chat, text, parse_mode: "HTML",
+  reply_markup: rows ? { inline_keyboard: rows } : KEYBOARD, ...extra,
+});
+const btn = (text, ...data) => ({ text, callback_data: data.join("|") });
+
+async function sha(s) {
+  const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+const hookSecret = (env) => sha("hook:" + env.SETUP_KEY + ":" + env.BOT_TOKEN);
+
+// ───────────── ডাটাবেস ─────────────
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)`,
+  // dow থাকলে প্রতি সপ্তাহে, date থাকলে শুধু ওই তারিখে
+  `CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, kind TEXT, dow INTEGER, date TEXT,
+     start INTEGER, "end" INTEGER, travel INTEGER DEFAULT 0, note TEXT DEFAULT '', stop INTEGER DEFAULT 0)`,
+  `CREATE TABLE IF NOT EXISTS overrides (date TEXT, task_id INTEGER, start INTEGER, "end" INTEGER, PRIMARY KEY (date, task_id))`,
+  `CREATE TABLE IF NOT EXISTS state (date TEXT, task_id INTEGER, name TEXT, kind TEXT, status TEXT,
+     pre INTEGER DEFAULT 0, started INTEGER DEFAULT 0, stopped INTEGER DEFAULT 0, nags INTEGER DEFAULT 0, next_at INTEGER,
+     PRIMARY KEY (date, task_id))`,
+];
+const q = (env, sql, ...a) => env.DB.prepare(sql).bind(...a);
+const all = async (env, sql, ...a) => (await q(env, sql, ...a).all()).results;
+const run = async (env, sql, ...a) => (await q(env, sql, ...a).run()).meta.changes;
+const setS = (env, k, v) => run(env, `INSERT INTO settings VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, String(v));
+const delS = (env, k) => run(env, `DELETE FROM settings WHERE k=?`, k);
+async function settings(env) {
+  const s = { lead: "30", morning: "420", night: "1375" };
+  for (const r of await all(env, `SELECT k,v FROM settings`)) s[r.k] = r.v;
+  return s;
+}
+
+async function install(env) {
+  await env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s)));
+  // "seeded" আর রুটিন একসাথে ঢোকে, তাই মাঝপথে থেমে অর্ধেক রুটিন থাকে না
+  if ((await settings(env)).seeded) return;
+  const ins = [q(env, `INSERT INTO settings VALUES ('seeded','1')`)];
+  for (const [name, kind, dows, s, e, o] of ROUTINE)
+    for (const d of dows)
+      ins.push(q(env, `INSERT INTO tasks (name,kind,dow,start,"end",travel,note,stop) VALUES (?,?,?,?,?,?,?,?)`,
+        name, kind, d, hm(s), hm(e), o.travel || 0, o.note || "", o.stop || 0));
+  await env.DB.batch(ins);
+}
+
+const DAY_SQL = `SELECT t.id, t.name, t.kind, t.dow, t.date AS once, t.travel, t.note, t.stop,
+  COALESCE(o.start,t.start) AS start, COALESCE(o."end",t."end") AS "end",
+  s.status, COALESCE(s.pre,0) AS pre, COALESCE(s.started,0) AS started, COALESCE(s.stopped,0) AS stopped,
+  COALESCE(s.nags,0) AS nags, s.next_at
+  FROM tasks t LEFT JOIN overrides o ON o.task_id=t.id AND o.date=?1
+  LEFT JOIN state s ON s.task_id=t.id AND s.date=?1
+  WHERE t.dow=?2 OR t.date=?1 ORDER BY start, t.id`;
+const dayTasks = (env, date) => all(env, DAY_SQL, date, dowOf(date));
+const findTask = async (env, date, id) => (await dayTasks(env, date)).find((t) => t.id === +id);
+const ensureState = (env, date, t) =>
+  run(env, `INSERT OR IGNORE INTO state (date,task_id,name,kind) VALUES (?,?,?,?)`, date, t.id, t.name, t.kind);
+async function setStatus(env, date, t, status) {
+  await ensureState(env, date, t);
+  await run(env, `UPDATE state SET status=? WHERE date=? AND task_id=?`, status, date, t.id);
+}
+
+// ───────────── প্রতি মিনিটের কাজ ─────────────
+const head = (t) => `${KIND[t.kind].icon} <b>${esc(t.name)}</b>${t.kind === "tuition" ? " (টিউশন)" : ""}\n🕒 ${range(t)}`;
+const noteLine = (t) => (t.note ? `\n📝 ${esc(t.note)}` : "");
+const actionRow = (date, t) => [
+  [btn("✅ শুরু করেছি", "st", date, t.id, "done")],
+  [btn("⏰ ১০ মিনিট পর", "st", date, t.id, "snooze"), btn("❌ আজ বাদ", "st", date, t.id, "skip")],
+];
+
+// আগে দখল, পরে পাঠানো: দুইবার যায় না, আর পাঠাতে না পারলে পরের মিনিটে আবার চেষ্টা হয়
+async function once(env, date, t, col, send) {
+  await ensureState(env, date, t);
+  if (!(await run(env, `UPDATE state SET ${col}=1 WHERE date=? AND task_id=? AND ${col}=0`, date, t.id))) return;
+  let ok = false;
+  try { ok = (await send()).ok; } finally {
+    if (!ok) await run(env, `UPDATE state SET ${col}=0 WHERE date=? AND task_id=?`, date, t.id);
+  }
+}
+async function daily(env, s, key, date, send) {
+  if (s[key] === date) return;
+  await setS(env, key, date);
+  let ok = false;
+  try { ok = (await send()).ok; } finally { if (!ok) await setS(env, key, s[key] || ""); }
+}
+
+export async function tick(env) {
+  const { date, min } = clock();
+  const s = await settings(env);
+  await setS(env, "last_tick", Date.now());
+  if (!s.chat) return;
+  const chat = s.chat, off = !!s["off:" + date], lead = +s.lead;
+  const tasks = await dayTasks(env, date);
+
+  if (min >= +s.morning && min < +s.morning + 60)
+    await daily(env, s, "morning_sent", date, () => say(env, chat, "🌅 <b>শুভ সকাল!</b>\n\n" + dayText(date, tasks, off)));
+
+  if (!off) for (const t of tasks) {
+    if (t.status === "skip") continue;
+    const k = KIND[t.kind], left = t.start - min;
+    if (k.track && !t.status && !t.pre && left > 0 && left <= lead) {
+      const go = t.travel ? `\n🚶 ${fmt(t.start - t.travel)}-এ বের হতে হবে` : "";
+      await once(env, date, t, "pre", () => say(env, chat, `⏳ আর <b>${bn(left)} মিনিট</b> পর\n\n${head(t)}${go}${noteLine(t)}`,
+        [[btn("❌ আজ বাদ", "st", date, t.id, "skip")]]));
+    } else if (!t.status && !t.started && left <= 0 && left > -20 && min < t.end) {
+      await once(env, date, t, "started", async () => {
+        await run(env, `UPDATE state SET next_at=? WHERE date=? AND task_id=?`, min + NAG_GAP, date, t.id);
+        return say(env, chat, `🔔 <b>এখন সময়:</b>\n\n${head(t)}${noteLine(t)}`, k.track ? actionRow(date, t) : null);
+      });
+    } else if (k.track && !t.status && t.started && t.next_at != null && min >= t.next_at && t.nags < MAX_NAGS && min < t.end) {
+      // একই next_at একবারই ধরা যায়, তাই ডাবল নক হয় না
+      if (await run(env, `UPDATE state SET nags=nags+1, next_at=? WHERE date=? AND task_id=? AND next_at=? AND status IS NULL`,
+        min + NAG_GAP, date, t.id, t.next_at))
+        await say(env, chat, `🔁 <b>আবার মনে করাচ্ছি:</b> শুরু করেছ?\n\n${head(t)}`, actionRow(date, t));
+    }
+    if (t.stop && !t.stopped && min >= t.end && min < t.end + 10)
+      await once(env, date, t, "stopped", () => {
+        const next = tasks.find((x) => x.start >= t.end && x.status !== "skip");
+        return say(env, chat, `🛑 <b>${esc(t.name)}: এখন থামো!</b>` +
+          (next ? `\n\nএর পর ${head(next)}` : ""));
+      });
+  }
+
+  if (min >= +s.night) await daily(env, s, "night_sent", date, async () => {
+    let r = await say(env, chat, await nightText(env, date, tasks, off));
+    if (r.ok && dowOf(date) === FRI) await say(env, chat, await weekReport(env, date));
+    await run(env, `DELETE FROM state WHERE date<?`, addDays(date, -60));
+    await run(env, `DELETE FROM overrides WHERE date<?`, addDays(date, -60));
+    await run(env, `DELETE FROM tasks WHERE date<?`, addDays(date, -60));
+    return r;
+  });
+}
+
+// ───────────── লেখা বানানো ─────────────
+const mark = (t) => (t.status === "done" ? "✅" : t.status === "skip" ? "❌" : KIND[t.kind].icon);
+function dayText(date, tasks, off) {
+  let out = `<b>${dayTitle(date)}</b>\n`;
+  if (off) return out + "\n🏖 এই দিন ছুটি, কোনো রিমাইন্ডার যাবে না।";
+  if (!tasks.length) return out + "\nকোনো কাজ নেই, পুরো দিন ফ্রি 🎉";
+  for (const t of tasks) out += `\n${mark(t)} ${range(t)}\n      <b>${esc(t.name)}</b>${t.status === "skip" ? " (বাদ)" : ""}`;
+  const n = tasks.filter((t) => t.kind === "tuition" && t.status !== "skip").length;
+  return out + `\n\nমোট টিউশন: <b>${bn(n)}টা</b>`;
+}
+async function weekText(env) {
+  const rows = await all(env, `SELECT * FROM tasks WHERE dow IS NOT NULL ORDER BY start`);
+  return "🗓 <b>সাপ্তাহিক রুটিন</b>\n" + [6, 0, 1, 2, 3, 4, 5].map((d) =>
+    `\n<b>${DAYS[d]}</b>\n` + (rows.filter((t) => t.dow === d).map((t) => `${KIND[t.kind].icon} ${range(t)}: ${esc(t.name)}`).join("\n") || "ফ্রি")).join("\n");
+}
+async function nightText(env, date, tasks, off) {
+  let out = `🌙 <b>আজকের হিসাব</b> (${dayTitle(date)})\n`;
+  const tr = tasks.filter((t) => KIND[t.kind].track);
+  if (off) out += "\n🏖 আজ ছুটি ছিল।";
+  else if (tr.length) {
+    const done = tr.filter((t) => t.status === "done"), skip = tr.filter((t) => t.status === "skip"), none = tr.filter((t) => !t.status);
+    out += `\n✅ হয়েছে: <b>${bn(done.length)}/${bn(tr.length)}</b>`;
+    if (skip.length) out += `\n❌ বাদ: ${skip.map((t) => esc(t.name)).join(", ")}`;
+    if (none.length) out += `\n❔ উত্তর দাওনি: ${none.map((t) => esc(t.name)).join(", ")}`;
+    if (done.length === tr.length) out += "\n\n🏆 সবগুলো শেষ, দারুণ!";
+  }
+  const tm = addDays(date, 1), s = await settings(env);
+  const first = (await dayTasks(env, tm)).find((t) => t.status !== "skip");
+  if (s["off:" + tm]) out += "\n\nকাল ছুটি 🏖";
+  else if (first) out += `\n\nকাল প্রথম কাজ: <b>${esc(first.name)}</b>, ${fmt(first.start)}`;
+  return out;
+}
+function stats(rows) {
+  const m = {};
+  for (const r of rows) {
+    if (!KIND[r.kind]?.track || !(r.started || r.status)) continue;
+    const x = (m[r.name] ||= { kind: r.kind, done: 0, total: 0 });
+    x.total++; if (r.status === "done") x.done++;
+  }
+  const v = Object.values(m), total = v.reduce((a, x) => a + x.total, 0), done = v.reduce((a, x) => a + x.done, 0);
+  return { m, total, done, pct: total ? Math.round((done * 100) / total) : null };
+}
+async function weekReport(env, date) {
+  const get = (a, b) => all(env, `SELECT * FROM state WHERE date>? AND date<=?`, addDays(date, a), addDays(date, b));
+  const cur = stats(await get(-7, 0)), old = stats(await get(-14, -7));
+  let out = "📊 <b>শেষ ৭ দিনের রিপোর্ট</b>\n";
+  if (!cur.total) return out + "\nএখনো কোনো হিসাব জমেনি। কাজের সময় ✅ চাপলে এখানে হিসাব আসবে।";
+  out += `\nমোট: <b>${bn(cur.done)}/${bn(cur.total)}</b> (${bn(cur.pct)}%)`;
+  if (old.pct != null) out += cur.pct === old.pct ? "\n➡️ আগের সপ্তাহের সমান" :
+    `\n${cur.pct > old.pct ? "📈 আগের সপ্তাহের চেয়ে বেড়েছে" : "📉 আগের সপ্তাহের চেয়ে কমেছে"}: ${bn(old.pct)}% → ${bn(cur.pct)}%`;
+  out += "\n";
+  for (const [n, x] of Object.entries(cur.m)) out += `\n${KIND[x.kind].icon} ${esc(n)}: ${bn(x.done)}/${bn(x.total)}`;
+
+  const tips = [];
+  for (const [n, x] of Object.entries(cur.m).sort((a, b) => (b[1].total - b[1].done) - (a[1].total - a[1].done))) {
+    const miss = x.total - x.done;
+    if (miss < 2 || miss / x.total < 0.4 || tips.length >= 3) continue;
+    tips.push(`<b>${esc(n)}</b> ${bn(x.total)} বারের মধ্যে ${bn(miss)} বার হয়নি বা উত্তর দাওনি। ` +
+      (x.kind === "tuition" ? "সময়টা ঠিক আছে কিনা দেখো, না হলে মেকআপ স্লট (রবি/বুধ ১:১৫) ব্যবহার করো।" : "সময়টা একটু সরিয়ে বা ছোট করে দেখো।"));
+  }
+  // সাপ্তাহিক রুটিনে কাজের মাঝে সবচেয়ে বড় ফাঁকা জায়গা
+  const rows = await all(env, `SELECT * FROM tasks WHERE dow IS NOT NULL ORDER BY dow, start`);
+  let gap = null;
+  for (let d = 0; d < 7; d++) {
+    let end = null;
+    for (const t of rows.filter((x) => x.dow === d)) {
+      if (end != null && t.start - end >= 45 && (!gap || t.start - end > gap.end - gap.start)) gap = { d, start: end, end: t.start };
+      end = Math.max(end ?? 0, t.end);
+    }
+  }
+  if (gap) tips.push(`<b>${DAYS[gap.d]} ${range(gap)}</b> ফাঁকা আছে। পড়া বা নতুন স্কিলের জন্য রাখতে পারো (➕ নতুন কাজ)।`);
+  if (cur.pct >= 85) tips.push("খুব ভালো চলছে, এই রুটিনটাই ধরে রাখো 💪");
+  return out + (tips.length ? "\n\n💡 <b>সাজেশন</b>\n" + tips.map((x) => "• " + x).join("\n") : "");
+}
+
+// ───────────── রুটিন বদল ─────────────
+const overlaps = (a, b) => a.start < b.end && b.start < a.end;
+async function clashText(env, date, t) {
+  const c = (await dayTasks(env, date)).filter((x) => x.id !== t.id && x.status !== "skip" && overlaps(x, t));
+  return c.length ? `\n\n⚠️ ${DAYS[dowOf(date)]} এর সাথে সময় মিলে যাচ্ছে: ${c.map((x) => `${esc(x.name)} (${range(x)})`).join(", ")}` : "";
+}
+async function makeupRows(env, date, t) {
+  const rows = [], s = await settings(env), today = clock().date;
+  const from = date > today ? date : today;
+  for (let i = 1; i <= 8 && rows.length < 2; i++) {
+    const d = addDays(from, i);
+    if (!MAKEUP.dows.includes(dowOf(d)) || s["off:" + d]) continue;
+    if ((await dayTasks(env, d)).some((x) => x.kind !== "rest" && x.status !== "skip" && overlaps(x, MAKEUP))) continue;
+    rows.push([btn(`➕ মেকআপ: ${dayTitle(d)}, ১:১৫`, "mk", date, t.id, d)]);
+  }
+  return rows;
+}
+async function addMakeup(env, date, id, slot) {
+  const t = await findTask(env, date, id);
+  if (!t) return "কাজটা আর রুটিনে নেই।";
+  const day = await dayTasks(env, slot);
+  if (day.some((x) => x.kind !== "rest" && x.status !== "skip" && overlaps(x, MAKEUP))) return "ওই স্লটে আগেই একটা কাজ আছে।";
+  const name = t.name.replace(/ \(মেকআপ\)$/, "") + " (মেকআপ)";
+  await run(env, `INSERT INTO tasks (name,kind,date,start,"end",travel,note) VALUES (?,?,?,?,?,?,?)`,
+    name, "tuition", slot, MAKEUP.start, MAKEUP.end, t.travel, t.note);
+  for (const r of day.filter((x) => x.kind === "rest" && overlaps(x, MAKEUP))) {
+    if (r.end > MAKEUP.end) await run(env, `INSERT OR REPLACE INTO overrides VALUES (?,?,?,?)`, slot, r.id, MAKEUP.end, r.end);
+    else await setStatus(env, slot, r, "skip");
+  }
+  return `✅ মেকআপ যোগ হলো: <b>${esc(name)}</b>\n${dayTitle(slot)}, ${range(MAKEUP)}`;
+}
+
+function dayPicker() {
+  const { date } = clock();
+  const rows = [];
+  for (let i = 0; i < 7; i++) {
+    const d = addDays(date, i);
+    const b = btn((i === 0 ? "আজ · " : i === 1 ? "কাল · " : "") + dayTitle(d), "day", d);
+    if (i % 2 === 0) rows.push([b]); else rows[rows.length - 1].push(b);
+  }
+  return rows;
+}
+async function dayMenu(env, date) {
+  const s = await settings(env), tasks = await dayTasks(env, date), off = !!s["off:" + date];
+  const rows = tasks.map((t) => [btn(`${mark(t)} ${t.name} · ${fmt(t.start)}`, "t", date, t.id)]);
+  rows.push([btn(off ? "🔔 ছুটি বাতিল" : "🏖 এই দিন পুরো ছুটি", "off", date)]);
+  return [`<b>${dayTitle(date)}</b>${off ? " (ছুটি)" : ""}\n\nকোনটা বদলাবে?`, rows];
+}
+function taskMenu(date, t) {
+  const rows = [];
+  if (t.status) rows.push([btn("↩️ ✅/❌ মুছে আগের মতো", "st", date, t.id, "undo")]);
+  else rows.push([btn("✅ হয়েছে", "st", date, t.id, "done"), btn("❌ এই দিন বাদ", "st", date, t.id, "skip")]);
+  rows.push([btn("🕒 শুধু এই তারিখের সময় বদল", "tm", "o", date, t.id)]);
+  if (t.dow != null) {
+    rows.push([btn(`🕒 প্রতি ${DAYS[t.dow]} সময় বদল`, "tm", "w", date, t.id)]);
+    rows.push([btn("🕒 সব দিনেরই সময় বদল", "tm", "a", date, t.id)]);
+  }
+  rows.push([btn("🗑 রুটিন থেকে মুছো", "del", date, t.id)], [btn("⬅️ পেছনে", "day", date)]);
+  return [`${dayTitle(date)}\n\n${mark(t)} <b>${esc(t.name)}</b>\n🕒 ${range(t)}${noteLine(t)}`, rows];
+}
+// একই নাম + একই সময়ের সব বারের সারি
+const siblings = (env, id) => all(env, `SELECT b.id, b.dow FROM tasks a JOIN tasks b
+  ON b.name=a.name AND b.start=a.start AND b.kind=a.kind AND b.dow IS NOT NULL WHERE a.id=?`, id);
+
+async function changeTime(env, p, r) {
+  const t = await findTask(env, p.date, p.id);
+  if (!t) return "কাজটা আর রুটিনে নেই।";
+  let ids = [t.id], where = `শুধু ${dayTitle(p.date)}`;
+  if (p.scope === "o") await run(env, `INSERT OR REPLACE INTO overrides VALUES (?,?,?,?)`, p.date, t.id, r.start, r.end);
+  else {
+    const today = clock().date;
+    where = `প্রতি ${DAYS[t.dow]}`;
+    if (p.scope === "a") {
+      const sib = await siblings(env, t.id);
+      ids = sib.map((x) => x.id); where = sib.map((x) => DAYS[x.dow]).join(", ");
+    }
+    for (const id of ids) {
+      await run(env, `UPDATE tasks SET start=?, "end"=? WHERE id=?`, r.start, r.end, id);
+      await run(env, `DELETE FROM overrides WHERE task_id=? AND date>=?`, id, today);
+    }
+  }
+  // নতুন সময়ে আবার মনে করানোর জন্য পুরনো "পাঠানো হয়েছে" চিহ্ন মুছি
+  for (const id of ids) await run(env, `DELETE FROM state WHERE task_id=? AND date>=? AND status IS NULL`, id, p.scope === "o" ? p.date : clock().date);
+  let clash = "";
+  if (p.scope === "a") for (let i = 0; i < 7; i++) {
+    const d = addDays(clock().date, i), x = (await dayTasks(env, d)).find((y) => ids.includes(y.id));
+    if (x) clash += await clashText(env, d, x);
+  } else clash = await clashText(env, p.date, { id: t.id, ...r });
+  return `✅ বদলেছি: <b>${esc(t.name)}</b>\n🕒 ${range(r)}\n📅 ${where}${clash}`;
+}
+async function addTask(env, p, r) {
+  if (!r.name) return null;
+  const name = r.name.slice(0, 60), ins = (dow, date) =>
+    run(env, `INSERT INTO tasks (name,kind,dow,date,start,"end") VALUES (?,?,?,?,?,?)`, name, p.kind, dow, date, r.start, r.end);
+  const today = clock().date;
+  let where, dates;
+  if (isDate(p.when)) { await ins(null, p.when); where = `শুধু ${dayTitle(p.when)}`; dates = [p.when]; }
+  else {
+    const dows = p.when === "all" ? [0, 1, 2, 3, 4, 5, 6] : [+p.when];
+    for (const d of dows) await ins(d, null);
+    where = p.when === "all" ? "প্রতিদিন" : `প্রতি ${DAYS[+p.when]}`;
+    dates = [0, 1, 2, 3, 4, 5, 6].map((i) => addDays(today, i)).filter((d) => dows.includes(dowOf(d)));
+  }
+  let clash = "";
+  for (const d of dates) {
+    const x = (await dayTasks(env, d)).filter((y) => y.name === name && y.start === r.start).pop();
+    if (x) clash += await clashText(env, d, x);
+  }
+  return `✅ যোগ হলো: ${KIND[p.kind].icon} <b>${esc(name)}</b>\n🕒 ${range(r)}\n📅 ${where}${clash}`;
+}
+
+// ───────────── মেসেজ আর বাটন ─────────────
+async function settingsMsg(env, s) {
+  const age = s.last_tick ? Math.round((Date.now() - +s.last_tick) / 6e4) : null;
+  return [`⚙️ <b>সেটিংস</b>\n\n⏳ আগে মনে করাই: <b>${bn(s.lead)} মিনিট</b>\n🌅 সকালের রুটিন: <b>${fmt(+s.morning)}</b>\n🌙 রাতের হিসাব: <b>${fmt(+s.night)}</b>` +
+    `\n\n${age != null && age < 5 ? "🟢 রিমাইন্ডার ঠিকমতো চলছে" : "🔴 রিমাইন্ডার চলছে না! Cloudflare-এ Cron Trigger আছে কিনা দেখো।"}` +
+    `\n\nসময় বদলাতে লেখো:\n<code>/morning 7:00am</code>\n<code>/night 10:55pm</code>`,
+  [[10, 15, 30, 45, 60].map((n) => btn((+s.lead === n ? "✔️ " : "") + bn(n), "lead", n))]];
+}
+
+async function onMessage(env, m) {
+  const text = (m.text || "").trim(), chat = String(m.chat.id), s = await settings(env);
+  if (text.startsWith("/start ") && text.slice(7).trim() === env.SETUP_KEY && m.chat.type === "private") {
+    await setS(env, "chat", chat);
+    return say(env, chat, "✅ <b>বট তোমার সাথে যুক্ত হয়েছে!</b>\n\nএখন থেকে প্রতিটা কাজের আগে মনে করিয়ে দেব। নিচের বাটনগুলো দিয়ে রুটিন দেখা আর বদলানো যাবে।");
+  }
+  if (chat !== s.chat) return; // অন্য কেউ মেসেজ দিলে চুপ
+  const { date } = clock();
+  const menu = Object.values(B).includes(text) || text.startsWith("/");
+  if (menu) await delS(env, "pending");
+
+  if (text === B.today || text === "/today") return say(env, chat, dayText(date, await dayTasks(env, date), !!s["off:" + date]));
+  if (text === B.tomorrow) { const d = addDays(date, 1); return say(env, chat, dayText(d, await dayTasks(env, d), !!s["off:" + d])); }
+  if (text === B.week) return say(env, chat, await weekText(env));
+  if (text === B.report) return say(env, chat, await weekReport(env, date));
+  if (text === B.settings) return say(env, chat, ...(await settingsMsg(env, s)));
+  if (text === B.edit) return say(env, chat, "কোন দিনের রুটিন?", dayPicker());
+  if (text === B.add) return say(env, chat, "নতুন কাজটা কবে?", [
+    [btn("শুধু আজ", "aw", date), btn("শুধু কাল", "aw", addDays(date, 1)), btn("প্রতিদিন", "aw", "all")],
+    [6, 0, 1, 2].map((d) => btn(DAYS[d], "aw", d)), [3, 4, 5].map((d) => btn(DAYS[d], "aw", d))]);
+  const cmd = /^\/(morning|night)\s+(.+)$/i.exec(text);
+  if (cmd) {
+    const key = cmd[1].toLowerCase(), r = parseRange(cmd[2] + "-11:59pm", key === "morning" ? 420 : 1375);
+    if (r.error || r.name) return say(env, chat, `সময়টা বুঝিনি। এভাবে লেখো: <code>/${key} ${key === "morning" ? "7:00am" : "10:55pm"}</code>`);
+    await setS(env, key, r.start);
+    return say(env, chat, `✅ এখন থেকে ${key === "morning" ? "সকালের রুটিন" : "রাতের হিসাব"} যাবে ${fmt(r.start)}-এ।`);
+  }
+
+  const p = !menu && s.pending ? JSON.parse(s.pending) : null;
+  if (p) {
+    const r = parseRange(text, p.near);
+    if (r.error) return say(env, chat, r.error);
+    const out = p.type === "time" ? await changeTime(env, p, r) : await addTask(env, p, r);
+    if (!out) return say(env, chat, "কাজের নামটাও লেখো, যেমন: <code>আড্ডা 5:00pm-7:00pm</code>");
+    await delS(env, "pending");
+    return say(env, chat, out);
+  }
+  return say(env, chat, "নিচের বাটনগুলো ব্যবহার করো 👇");
+}
+
+async function onCallback(env, c) {
+  const s = await settings(env), chat = String(c.message?.chat.id);
+  if (chat !== s.chat) return tg(env, "answerCallbackQuery", { callback_query_id: c.id });
+  const [op, ...a] = (c.data || "").split("|");
+  let toast;
+  const edit = (text, rows) => tg(env, "editMessageText", {
+    chat_id: chat, message_id: c.message.message_id, text, parse_mode: "HTML", reply_markup: { inline_keyboard: rows || [] } });
+  const ask = (p, text) => setS(env, "pending", JSON.stringify(p)).then(() => edit(text));
+  const gone = () => edit("এই কাজটা আর রুটিনে নেই।");
+
+  if (op === "st") {
+    const [date, id, what] = a, t = await findTask(env, date, id), now = clock();
+    if (!t) await gone();
+    else if (what === "snooze") {
+      if (date !== now.date || now.min + 10 >= t.end) toast = "এই কাজের সময় প্রায় শেষ, আর পেছানো যাবে না।";
+      else {
+        await ensureState(env, date, t);
+        await run(env, `UPDATE state SET next_at=?, nags=0, status=NULL WHERE date=? AND task_id=?`, now.min + 10, date, t.id);
+        await edit(`⏰ ঠিক আছে, ${fmt(now.min + 10)}-এ আবার বলব।\n\n${head(t)}`, [[btn("✅ শুরু করেছি", "st", date, t.id, "done")]]);
+      }
+    } else if (what === "undo") {
+      await setStatus(env, date, t, null);
+      await edit(...taskMenu(date, { ...t, status: null }));
+    } else if (what === "done" || what === "skip") {
+      await setStatus(env, date, t, what);
+      const rows = what === "skip" && t.kind === "tuition" ? await makeupRows(env, date, t) : [];
+      rows.push([btn("↩️ ভুলে চেপেছি", "st", date, t.id, "undo")]);
+      await edit(`${what === "done" ? "✅ দারুণ!" : "❌ বাদ দেওয়া হলো"}\n\n${head(t)}` + (rows.length > 1 ? "\n\nমেকআপ ক্লাস রাখবে?" : ""), rows);
+    }
+  } else if (op === "mk") await edit(await addMakeup(env, a[0], a[1], a[2]));
+  else if (op === "day") await edit(...(await dayMenu(env, a[0])));
+  else if (op === "t") { const t = await findTask(env, a[0], a[1]); await (t ? edit(...taskMenu(a[0], t)) : gone()); }
+  else if (op === "off") {
+    const k = "off:" + a[0];
+    if (s[k]) await delS(env, k); else await setS(env, k, 1);
+    await edit(...(await dayMenu(env, a[0])));
+  } else if (op === "tm") {
+    const [scope, date, id] = a, t = await findTask(env, date, id);
+    if (!t) await gone();
+    else await ask({ type: "time", scope, date, id: +id, near: t.start },
+      `<b>${esc(t.name)}</b>, এখন ${range(t)}\n\nনতুন সময়টা লিখে পাঠাও, যেমন:\n<code>7:30pm-8:30pm</code>`);
+  } else if (op === "del") {
+    const t = await findTask(env, a[0], a[1]);
+    if (!t) await gone();
+    else await edit(`🗑 <b>${esc(t.name)}</b> রুটিন থেকে মুছব?`, [
+      [btn(t.dow == null ? "হ্যাঁ, মুছো" : `শুধু প্রতি ${DAYS[t.dow]}`, "delok", "w", ...a)],
+      ...(t.dow == null ? [] : [[btn("সব দিন থেকে", "delok", "a", ...a)]]), [btn("না, থাক", "t", ...a)]]);
+  } else if (op === "delok") {
+    const [scope, date, id] = a, t = await findTask(env, date, id);
+    if (!t) await gone();
+    else {
+      const ids = scope === "a" ? (await siblings(env, t.id)).map((x) => x.id) : [t.id];
+      for (const i of ids) {
+        await run(env, `DELETE FROM tasks WHERE id=?`, i);
+        await run(env, `DELETE FROM overrides WHERE task_id=?`, i);
+      }
+      await edit(`🗑 মুছে দিয়েছি: <b>${esc(t.name)}</b>`);
+    }
+  } else if (op === "aw") {
+    const ks = Object.entries(KIND).map(([k, v]) => btn(`${v.icon} ${v.label}`, "ak", a[0], k));
+    await edit("কী ধরনের কাজ?", [ks.slice(0, 3), ks.slice(3)]);
+  } else if (op === "ak" && KIND[a[1]]) {
+    await ask({ type: "add", when: a[0], kind: a[1] }, "কাজের নাম আর সময় একসাথে লিখে পাঠাও, যেমন:\n<code>আড্ডা 5:00pm-7:00pm</code>");
+  } else if (op === "lead" && +a[0] > 0) {
+    await setS(env, "lead", +a[0]);
+    await edit(...(await settingsMsg(env, { ...s, lead: String(+a[0]) })));
+  }
+  return tg(env, "answerCallbackQuery", { callback_query_id: c.id, text: toast });
+}
+
+// ───────────── সেটআপ পেজ ─────────────
+const page = (body, status = 200) => new Response(
+  `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>রুটিন বট</title>
+<body style="font:18px/1.6 system-ui;max-width:34rem;margin:3rem auto;padding:0 1rem">${body}`,
+  { status, headers: { "content-type": "text/html; charset=utf-8", "referrer-policy": "no-referrer", "cache-control": "no-store" } });
+
+async function setup(env, url) {
+  const miss = [!env.BOT_TOKEN && "BOT_TOKEN (Secret)", !env.SETUP_KEY && "SETUP_KEY (Secret)", !env.DB && "DB (D1 binding)"].filter(Boolean);
+  if (miss.length) return page(`<h2>❌ বাকি আছে</h2><p>Cloudflare-এ এগুলো বসাও: <b>${miss.join(", ")}</b></p>`, 500);
+  if (!/^[A-Za-z0-9_-]{12,64}$/.test(env.SETUP_KEY))
+    return page("<h2>❌ SETUP_KEY ঠিক নেই</h2><p>১২–৬৪ অক্ষর হতে হবে, শুধু ইংরেজি অক্ষর, সংখ্যা, _ আর -</p>", 500);
+  if (url.searchParams.get("key") !== env.SETUP_KEY) return page("<h2>❌ key মেলেনি</h2>", 403);
+  const me = await tg(env, "getMe", {});
+  if (!me.ok) return page(`<h2>❌ BOT_TOKEN কাজ করছে না</h2><p>${esc(me.description)}</p>`, 500);
+  await install(env);
+  const h = await tg(env, "setWebhook", { url: url.origin + "/hook", secret_token: await hookSecret(env), allowed_updates: ["message", "callback_query"] });
+  if (!h.ok) return page(`<h2>❌ Webhook বসেনি</h2><p>${esc(h.description)}</p>`, 500);
+  return page(`<h2>✅ সেটআপ হয়ে গেছে</h2><p>শেষ ধাপ: নিচের লিংকে গিয়ে <b>Start</b> চাপো।</p>
+<p><a style="font-size:1.3rem" href="https://t.me/${me.result.username}?start=${env.SETUP_KEY}">@${me.result.username} খোলো →</a></p>
+<p>এই লিংক কাউকে দিও না।</p>`);
+}
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    if (url.pathname === "/setup") {
+      try { return await setup(env, url); } catch (e) { console.log(e.stack); return page(`<h2>❌ সমস্যা</h2><p>${esc(e.message)}</p>`, 500); }
+    }
+    if (url.pathname === "/hook" && req.method === "POST") {
+      if (!env.SETUP_KEY || req.headers.get("x-telegram-bot-api-secret-token") !== (await hookSecret(env))) return new Response("no", { status: 403 });
+      try {
+        const u = await req.json();
+        if (u.message) await onMessage(env, u.message);
+        else if (u.callback_query) await onCallback(env, u.callback_query);
+      } catch (e) { console.log(e.stack); }
+      return new Response("ok"); // সবসময় ok, না হলে Telegram একই জিনিস বারবার পাঠায়
+    }
+    return page("<h2>রুটিন বট চলছে</h2>");
+  },
+  async scheduled(_ev, env) { await tick(env); },
+};

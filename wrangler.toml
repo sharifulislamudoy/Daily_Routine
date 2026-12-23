@@ -1,0 +1,12 @@
+# শুধু কম্পিউটার থেকে wrangler দিয়ে deploy করলে লাগবে। ওয়েবসাইটে কপি-পেস্ট করলে লাগবে না।
+name = "routine-bot"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[triggers]
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "routine"
+database_id = "PASTE_DATABASE_ID"
