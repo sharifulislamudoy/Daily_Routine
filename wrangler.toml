@@ -7,7 +7,7 @@ workers_dev = true
 [triggers]
 crons = ["* * * * *"]
 
-# database_id ইচ্ছা করেই নেই: "routine" নামের ডাটাবেস থাকলে সেটা যুক্ত হয়, না থাকলে নিজে তৈরি হয়।
 [[d1_databases]]
 binding = "DB"
 database_name = "routine"
+database_id = "770e7738-665f-4666-a1d5-10861d31624c"
