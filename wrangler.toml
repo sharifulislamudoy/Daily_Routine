@@ -1,12 +1,13 @@
-# শুধু কম্পিউটার থেকে wrangler দিয়ে deploy করলে লাগবে। ওয়েবসাইটে কপি-পেস্ট করলে লাগবে না।
+# GitHub থেকে Cloudflare-এ deploy হওয়ার সময় এই ফাইলটা ব্যবহার হয়।
 name = "routine-bot"
 main = "worker.js"
 compatibility_date = "2026-12-01"
+workers_dev = true
 
 [triggers]
 crons = ["* * * * *"]
 
+# database_id ইচ্ছা করেই নেই: "routine" নামের ডাটাবেস থাকলে সেটা যুক্ত হয়, না থাকলে নিজে তৈরি হয়।
 [[d1_databases]]
 binding = "DB"
 database_name = "routine"
-database_id = "PASTE_DATABASE_ID"
