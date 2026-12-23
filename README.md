@@ -12,7 +12,7 @@
 [dash.cloudflare.com](https://dash.cloudflare.com) → **Storage & Databases → D1** → **Create Database** → নাম `routine`
 
 ## ৩. Worker
-1. **Workers & Pages → Create → Worker** (Hello World) → নাম `routine-bot` → **Deploy**
+1. **Workers & Pages → Create → Worker** (Hello World) → নাম `daily-routine` → **Deploy**
 2. **Edit code** → পুরনো সব কোড মুছে `worker.js`-এর পুরোটা পেস্ট → **Deploy**
 
 ## ৪. সংযোগ (Worker-এর পেজে)
@@ -26,7 +26,7 @@
 সবশেষে **Deploy** চাপো।
 
 ## ৫. চালু
-1. ব্রাউজারে খোলো: `https://routine-bot.<তোমার-নাম>.workers.dev/setup?key=<SETUP_KEY>`
+1. ব্রাউজারে খোলো: `https://daily-routine.<তোমার-নাম>.workers.dev/setup?key=<SETUP_KEY>`
 2. ✅ দেখালে নিচের লিংকে গিয়ে Telegram-এ **Start** চাপো।
 3. ৫ মিনিট পর **⚙️ সেটিংস**-এ 🟢 দেখালে সব ঠিক আছে। 🔴 হলে Cron Trigger দেখো।
 
