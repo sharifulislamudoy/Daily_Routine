@@ -1,8 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import worker, { tick, parseRange } from "../worker.js";
+import worker, { tick } from "../worker.js";
+import { parseRange } from "../lib.js";
+import { parseMoney, tk } from "../money.js";
 
+let jobApi = { today: 0, week: 2, goal: 7, total: 9, followups: [] };
 const KEY = "test_key_12345", realNow = Date.now;
 const origLog = console.log; console.log = (...a) => { if (/^\w*Error/.test(String(a[0]))) process.exitCode = 1, origLog("SWALLOWED", ...a); else origLog(...a); };
 function mk() {
@@ -16,12 +19,13 @@ function mk() {
   const env = { BOT_TOKEN: "T", SETUP_KEY: KEY, DB: { prepare, batch: async (l) => { used -= l.length - 1; for (const s of l) await s.run(); } } };
   const sent = []; let fail = 0, hook;
   globalThis.fetch = async (u, o) => {
-    const method = u.split("/").pop(), b = JSON.parse(o.body);
+    if (String(u).startsWith("https://jobs.dev")) { assert.equal(o.headers.authorization, "Bearer jk"); return Response.json(jobApi); }
+    const method = u.split("/").pop(), b = o.body instanceof FormData ? { doc: await o.body.get("document").text(), name: o.body.get("document").name } : JSON.parse(o.body);
     if (method === "sendMessage" && fail > 0) { fail--; return Response.json({ ok: false, description: "boom" }); }
     if (method === "setWebhook") hook = b;
     if (b.text && method !== "answerCallbackQuery") {
       assert.ok(b.text.length <= 4096);
-      for (const r of b.reply_markup?.inline_keyboard || []) for (const x of r) assert.ok(Buffer.byteLength(x.callback_data) <= 64);
+      for (const r of b.reply_markup?.inline_keyboard || []) for (const x of r) assert.ok(Buffer.byteLength(x.callback_data || "") <= 64);
     }
     sent.push({ method, ...b });
     return Response.json({ ok: true, result: { username: "mybot" } });
@@ -38,7 +42,9 @@ function mk() {
       for (let i = m(from); i <= m(to); i++) { const h = `${String(i / 60 | 0).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}`;
         at(date, h); used = 0; await tick(env); for (const x of take()) out.push([h, x.text, x]); } return out; } };
 }
-async function ready(date = "2026-12-26") { const b = mk(); b.at(date, "00:00"); assert.equal((await b.setup()).status, 200); b.take(); await b.text("/start " + KEY); return b; }
+// রুটিনের টেস্টে টাকা/জবের মেসেজ বন্ধ থাকে
+async function ready(date = "2026-12-26", extra) { const b = await base0(date); if (!extra) { await b.tap("sw|money"); await b.tap("sw|job"); } return b; }
+async function base0(date) { const b = mk(); b.at(date, "00:00"); assert.equal((await b.setup()).status, 200); b.take(); await b.text("/start " + KEY); return b; }
 const id = (b, name, dow) => b.db.prepare("SELECT id FROM tasks WHERE name=? AND dow=?").get(name, dow).id;
 const when = (o, re) => o.filter((x) => re.test(x[1])).map((x) => x[0]);
 
@@ -193,5 +199,82 @@ test("parseRange", () => {
   assert.deepEqual(p("7:15-8:15", 1155), [1155, 1215, ""]);
   assert.deepEqual(p("10pm-12am"), [1320, 1440, ""]);
   assert.equal(p("X 7-8"), "err"); assert.equal(p("9pm-8pm"), "err"); assert.equal(p("hello"), "err");
+});
+const cash = (b) => b.db.prepare("SELECT SUM(CASE WHEN type IN ('expense','lend','payback') THEN -amount ELSE amount END)/100.0 c FROM money").get().c;
+test("parseMoney", () => {
+  const p = (t) => { const r = parseMoney(t); return r && [r.amount / 100, r.note, r.type]; };
+  assert.deepEqual(p("চা ২০"), [20, "চা", undefined]);
+  assert.deepEqual(p("৫০০ টাকা বাজার"), [500, "বাজার", undefined]);
+  assert.deepEqual(p("২ কেজি চাল ১৫০"), [150, "২ কেজি চাল".replace("২", "2"), undefined]);
+  assert.deepEqual(p("150 চাল ২ কেজি"), [150, "চাল 2 কেজি", undefined]);
+  assert.deepEqual(p("+5,000 টিউশন"), [5000, "টিউশন", "income"]);
+  assert.deepEqual(p("আয় ৫ হাজার ফামিদ"), [5000, "ফামিদ", "income"]);
+  assert.deepEqual(p("আয়না ৩০০"), [300, "আয়না".normalize("NFC"), undefined]);
+  assert.deepEqual(p("rent 1.5k"), [1500, "rent", undefined]);
+  assert.deepEqual(p("বাস 12.50"), [12.5, "বাস", undefined]);
+  assert.equal(p("01712345678 কল"), null); assert.equal(p("হ্যালো"), null);
+  assert.equal(tk(12345650), "৳১,২৩,৪৫৬.৫০"); assert.equal(tk(-50000), "−৳৫০০"); assert.equal(tk(0), "৳০");
+});
+test("kakeibo: opening, quick entries, loans, carry-over", async () => {
+  const d = "2026-12-26", b = await ready(d, true); b.at(d, "09:00");
+  assert.match((await b.text("💰 কাকিবো"))[0].text, /কত টাকা আছে/);
+  assert.match((await b.text("5000"))[0].text, /চালু[\s\S]*শুরুর টাকা: <b>৳৫,০০০/);
+  let m = (await b.text("চা ২০"))[0]; assert.match(m.text, /লিখে রাখলাম[\s\S]*এখন হাতে: <b>৳৪,৯৮০/);
+  await b.tap(datas(m)[0]); assert.equal(b.db.prepare("SELECT cat FROM money WHERE note='চা'").get().cat, "need");
+  await b.text("➕ আয়"); await b.text("টিউশন ৩০০০"); assert.equal(cash(b), 7980);
+  await b.text("বাজার ৫০০\n+২০০ বোনাস\nকিছু না"); assert.equal(cash(b), 7680);
+  await b.tap(`$add|lend|${d}`); assert.match((await b.text("৫০০"))[0].text, /নাম আর টাকা/); await b.text("রাকিব ৫০০");
+  await b.tap(`$add|borrow|${d}`); await b.text("সুমন ১০০০"); assert.equal(cash(b), 8180);
+  m = (await b.text("🤝 ধার"))[0]; assert.match(m.text, /আমি পাব:<\/b> ৳৫০০[\s\S]*দিতে হবে:<\/b> ৳১,০০০/);
+  await b.tap(datas(m).find((x) => x.startsWith("$ret|lendback"))); assert.match((await b.text("২০০"))[0].text, /বাকি থাকল: ৳৩০০/);
+  assert.equal(cash(b), 8380);
+  b.at("2026-12-27", "09:00"); assert.match((await b.text("📒 আজকের টাকা"))[0].text, /শুরুর টাকা: <b>৳৮,৩৮০/);
+});
+test("kakeibo: edit, delete, move, reconcile", async () => {
+  const d = "2026-12-26", b = await ready(d, true); b.at(d, "09:00"); await b.text("💰 কাকিবো"); await b.text("1000"); await b.text("ভুল 100");
+  const i = b.db.prepare("SELECT id FROM money WHERE note='ভুল'").get().id;
+  await b.tap(`$set|amount|${i}`); await b.text("৩০০"); assert.equal(cash(b), 700);
+  await b.tap(`$set|note|${i}`); await b.text("ঠিক নাম"); await b.tap(`$type|${i}|income`); assert.equal(cash(b), 1300);
+  await b.tap(`$move|${i}|-1`); assert.equal(b.db.prepare("SELECT date FROM money WHERE id=?").get(i).date, "2026-12-25");
+  await b.tap(`$move|${i}|1`); await b.tap(`$move|${i}|1`); assert.equal(b.db.prepare("SELECT date FROM money WHERE id=?").get(i).date, d);
+  await b.tap(`$del|${i}`); assert.equal(cash(b), 1300); await b.tap(`$delok|${i}`); assert.equal(cash(b), 1000);
+  await b.text("🔧 হাতের টাকা মিলাও"); assert.match((await b.text("950"))[0].text, /মিলিয়ে দিলাম \(−৳৫০\)/); assert.equal(cash(b), 950);
+  await b.text("🔧 হাতের টাকা মিলাও"); assert.match((await b.text("0"))[0].text, /এখন হাতে: <b>৳০/);
+  assert.equal((await b.tap(`$delok|1`)).length, 1); assert.equal(cash(b), 0);
+});
+test("kakeibo: 6-hourly nudges, night close, export, print", async () => {
+  const d = "2026-12-26", b = await ready(d, true); b.at(d, "09:00"); await b.text("💰 কাকিবো"); await b.text("1000");
+  const o = await b.day(d, "10:00", "23:59");
+  assert.deepEqual(when(o, /কিছু খরচ বা আয়/), ["11:00", "17:00"]); assert.deepEqual(when(o, /রাতের হিসাব:/), ["23:00"]);
+  b.at("2026-12-27", "00:20"); await b.tap(`$add|expense|${d}`); await b.text("রাতের খাবার 150"); // রাত ১২টার পরও আগের দিনেই লেখে
+  assert.equal(b.db.prepare("SELECT date FROM money WHERE amount=15000").get().date, d);
+  assert.match((await b.tap(`$ok|${d}`))[0].text, /কালকের শুরুর টাকা: <b>৳৮৫০/);
+  await b.text('=HYPER("x") <b> 10');
+  const x = await b.tap("$x|w0"); const doc = x.find((y) => y.doc); assert.match(doc.name, /2026-12-26_2026-12-27/); assert.match(doc.doc, /"HYPER\(""x""\) <b>"/);
+  const link = x.find((y) => y.reply_markup).reply_markup.inline_keyboard[0][0].url;
+  const get = (u) => worker.fetch(new Request(u), b.env);
+  let r = await get(link); assert.equal(r.status, 200); const h = await r.text(); assert.ok(!h.includes('<b> 10') && h.includes("&lt;b&gt;")); assert.match(h, /৮৫০/);
+  assert.equal((await get(link.replace("from=2026-12-26", "from=2026-01-01"))).status, 403);
+  b.at("2026-12-29", "09:00"); assert.equal((await get(link)).status, 403);
+  assert.match((await b.text("📈 মাসের খরচ"))[0].text, /খরচ: <b>৳১৬০/);
+  assert.equal((await b.tap("$x|m1")).filter((y) => y.doc).length, 0);
+});
+test("job: 7am, one evening re-ask, snooze, app link", async () => {
+  const d = "2026-12-26", b = await ready(d, true);
+  let o = await b.day(d, "06:30", "17:00"); assert.deepEqual(when(o, /জবে অ্যাপ্লাই করো|অ্যাপ্লাই করেছ\?/), ["07:00", "16:20"]);
+  const n = "2026-12-27"; await b.day(n, "06:59", "07:05"); await b.tap(`j|${n}|snooze`);
+  o = await b.day(n, "07:06", "08:20"); assert.deepEqual(when(o, /অ্যাপ্লাই করেছ\?/), ["08:05"]);
+  await b.tap(`j|${n}|done`); o = await b.day(n, "16:00", "17:00"); assert.equal(when(o, /অ্যাপ্লাই/).length, 0);
+  Object.assign(b.env, { JOB_APP_URL: "https://jobs.dev/", JOB_API_KEY: "jk" });
+  jobApi.followups = [{ company: "<Acme>", title: "Dev", due: "2026-12-28" }];
+  o = await b.day("2026-12-28", "07:00", "07:01"); assert.match(o.find((x) => /অ্যাপ্লাই/.test(x[1]))[1], /২\/৭টা[\s\S]*&lt;Acme&gt;/);
+  jobApi.today = 1; o = await b.day("2026-12-28", "16:00", "17:00"); assert.equal(when(o, /অ্যাপ্লাই/).length, 0); // অ্যাপে লেখা হয়েছে
+});
+test("menus", async () => {
+  const b = await ready("2026-12-26", true); b.at("2026-12-26", "09:00");
+  assert.match((await b.text("হ্যালো"))[0].text, /বুঝিনি/);
+  assert.equal((await b.text("🗓 রুটিন"))[0].reply_markup.keyboard.at(-1).at(-1), "🏠 মেনু");
+  for (const t of ["🏠 মেনু", "💰 কাকিবো", "💼 জব", "📤 এক্সপোর্ট", "✏️ টাকার ভুল ঠিক"]) assert.equal((await b.text(t)).length, 1, t);
+  assert.match((await b.text("🏠 মেনু"))[0].text, /কোনটা নিয়ে/); assert.match((await b.text("কাল ৩টায় মিটিং"))[0].text, /বুঝিনি/); assert.match((await b.text("7:30pm-8:30pm"))[0].text, /বুঝিনি|সংখ্যাটা/);
 });
 test.after(() => (Date.now = realNow));

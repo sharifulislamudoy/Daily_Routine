@@ -1,5 +1,11 @@
-// রুটিন বট: Telegram + Cloudflare Workers + D1 (সব ফ্রি প্ল্যানে চলে)
-// যা যা লাগবে:  Secret: BOT_TOKEN, SETUP_KEY | D1 binding: DB | Cron: * * * * *
+// রুটিন + কাকিবো + জব রিমাইন্ডার বট: Telegram + Cloudflare Workers + D1 (সব ফ্রি প্ল্যানে চলে)
+// Secret: BOT_TOKEN, SETUP_KEY (জব অ্যাপের জন্য ঐচ্ছিক: JOB_APP_URL, JOB_API_KEY)
+// এই ফাইলে রুটিনের কাজ। টাকার কাজ money.js-এ, জবের কাজ job.js-এ, কমন জিনিস lib.js-এ।
+import {
+  DAYS, addDays, all, bn, btn, clock, daily, dayTitle, delS, dowOf, esc, fmt, hm, hookSecret, isDate, monthTitle, nav, parseRange, q, range, run, say, setPending, setS, shiftMonth, short, tg,
+} from "./lib.js";
+import * as money from "./money.js";
+import * as job from "./job.js";
 
 // ───────────── শুরুর রুটিন (প্রথমবার সেটআপে একবারই ডাটাবেসে ঢোকে) ─────────────
 // পরে বদলাতে হলে Telegram থেকেই বদলানো যায়, এখানে হাত দিতে হবে না।
@@ -46,99 +52,22 @@ const KIND = {
 };
 // track: true হলে আগে মনে করায়, হিসাব রাখে, উত্তর না দিলে আবার নক করে
 
-const DAYS = ["রবিবার", "সোমবার", "মঙ্গলবার", "বুধবার", "বৃহস্পতিবার", "শুক্রবার", "শনিবার"];
-const MONTHS = ["জানুয়ারি", "ফেব্রুয়ারি", "মার্চ", "এপ্রিল", "মে", "জুন", "জুলাই", "আগস্ট", "সেপ্টেম্বর", "অক্টোবর", "নভেম্বর", "ডিসেম্বর"];
 const KEEP_DAYS = 400; // এত দিনের হিসাব রাখে
 const NAG_GAP = 10, MAX_NAGS = 3;
 const B = { today: "📅 আজ", tomorrow: "📆 কাল", week: "🗓 সপ্তাহ", edit: "✏️ রুটিন বদল", add: "➕ নতুন কাজ", month: "🧾 মাসের হিসাব", makeup: "🔁 মেকআপ", report: "📊 রিপোর্ট", settings: "⚙️ সেটিংস" };
-const KEYBOARD = { keyboard: [[B.today, B.tomorrow, B.week], [B.edit, B.add], [B.month, B.makeup], [B.report, B.settings]], resize_keyboard: true, is_persistent: true };
-
-// ───────────── সময় আর লেখার সাহায্যকারী ─────────────
-const bn = (x) => String(x).replace(/\d/g, (d) => "০১২৩৪৫৬৭৮৯"[d]);
-const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-const hm = (s) => { const [h, m] = s.split(":").map(Number); return h * 60 + m; };
-const isoOf = (ms) => new Date(ms).toISOString().slice(0, 10);
-const addDays = (date, n) => isoOf(Date.parse(date) + n * 864e5);
-const dowOf = (date) => new Date(date + "T00:00:00Z").getUTCDay();
-const isDate = (s) => /^\d{4}-\d\d-\d\d$/.test(s);
-
-function clock() { // বাংলাদেশ সময় = UTC+6
-  const d = new Date(Date.now() + 6 * 36e5);
-  return { date: isoOf(d.getTime()), min: d.getUTCHours() * 60 + d.getUTCMinutes() };
-}
-function fmt(min) {
-  const h = Math.floor(min / 60) % 24, m = min % 60;
-  const p = h < 4 ? "রাত" : h < 12 ? "সকাল" : h < 15 ? "দুপুর" : h < 18 ? "বিকেল" : h < 20 ? "সন্ধ্যা" : "রাত";
-  return `${p} ${bn(h % 12 || 12)}:${bn(String(m).padStart(2, "0"))}`;
-}
-const range = (t) => `${fmt(t.start)} – ${fmt(t.end)}`;
-const short = (date) => `${bn(+date.slice(8))}/${bn(+date.slice(5, 7))}`;
-const dayTitle = (date) => `${DAYS[dowOf(date)]}, ${bn(+date.slice(8))}/${bn(+date.slice(5, 7))}`;
-
-const T_RE = /(সকাল|দুপুর|বিকেল|বিকাল|সন্ধ্যা|রাত)?\s*(\d{1,2})(?:[:.](\d{2}))?\s*(?:টা(?:য়|য়)?)?\s*(am|pm)?/iu;
-const RANGE_RE = new RegExp(T_RE.source + "\\s*(?:-|–|—|to|থেকে)\\s*" + T_RE.source + "\\s*$", "iu");
-
-function candidates(word, h, m, ap) { // সম্ভাব্য মিনিট; am/pm না বললে দুইটাই
-  h = +h; m = +(m || 0);
-  if (h > 24 || m > 59) return [];
-  if (h > 12 || h === 0) return [h * 60 + m];
-  const am = (h % 12) * 60 + m, pm = am + 720;
-  if (ap) return [/a/i.test(ap) ? am : pm];
-  if (word === "সকাল") return [am];
-  if (word === "দুপুর") return [h === 11 ? am : pm];
-  if (word === "রাত") return [h === 12 || h < 5 ? am : pm];
-  if (word) return [pm];
-  return [am, pm];
-}
-// "7:30pm-8:30pm", "সন্ধ্যা ৭:৩০ - ৮:৩০" → { start, end, name } বা { error }
-export function parseRange(text, near) {
-  const t = text.replace(/[০-৯]/g, (d) => "০১২৩৪৫৬৭৮৯".indexOf(d)).trim();
-  const r = RANGE_RE.exec(t);
-  if (!r) return { error: "সময়টা বুঝিনি। এভাবে লেখো: <code>7:30pm-8:30pm</code>" };
-  let s = candidates(r[1], r[2], r[3], r[4]);
-  if (s.length > 1 && r[8] && !r[5]) { // "7-8pm": শেষেরটা দেখে শুরু ঠিক করি
-    const e = candidates(null, r[6], r[7], r[8])[0];
-    const ok = s.filter((x) => x < e);
-    if (ok.length) s = [Math.max(...ok)];
-  }
-  if (s.length > 1) {
-    if (near == null) return { error: "সকাল না রাত বুঝিনি। am/pm দিয়ে লেখো: <code>7:30pm-8:30pm</code>" };
-    s.sort((a, b) => Math.abs(a - near) - Math.abs(b - near));
-  }
-  const start = s[0];
-  let ends = candidates(r[5], r[6], r[7], r[8]).map((x) => (x === 0 ? 1440 : x));
-  ends = ends.filter((x) => x > start).sort((a, b) => a - b);
-  if (start == null || !ends.length) return { error: "শেষের সময় শুরুর পরে আর রাত ১২টার মধ্যে হতে হবে।" };
-  return { start, end: ends[0], name: t.slice(0, r.index).replace(/[\s,:\-–—]+$/, "").trim() };
-}
-
-// ───────────── Telegram ─────────────
-async function tg(env, method, body) {
-  const r = await fetch(`${env.TG_API || "https://api.telegram.org"}/bot${env.BOT_TOKEN}/${method}`, {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-  });
-  const j = await r.json().catch(() => ({ ok: false, description: "HTTP " + r.status }));
-  if (!j.ok) console.log("telegram", method, j.description);
-  return j;
-}
-const say = (env, chat, text, rows, extra) => tg(env, "sendMessage", {
-  chat_id: chat, text, parse_mode: "HTML",
-  reply_markup: rows ? { inline_keyboard: rows } : KEYBOARD, ...extra,
-});
-const btn = (text, ...data) => ({ text, callback_data: data.join("|") });
-
-async function sha(s) {
-  const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
-  return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-const hookSecret = (env) => sha("hook:" + env.SETUP_KEY + ":" + env.BOT_TOKEN);
+const HOME = "🏠 মেনু", ROUTINE_MENU = "🗓 রুটিন";
+const MAIN_KB = [[ROUTINE_MENU], [money.MENU, job.MENU], [B.settings]];
+const ROUTINE_KB = [[B.today, B.tomorrow, B.week], [B.edit, B.add], [B.month, B.makeup], [B.report, HOME]];
+const MONEY_KB = [...money.KEYS, [HOME]];
 
 // ───────────── ডাটাবেস ─────────────
+const SCHEMA_V = "3"; // নতুন টেবিল যোগ করলে এটা বাড়াতে হবে
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)`,
   // কোন বাদ যাওয়া ক্লাসের মেকআপ কবে; mk_id NULL মানে "মেকআপ লাগবে না"
   `CREATE TABLE IF NOT EXISTS makeups (date TEXT, task_id INTEGER, slot TEXT, mk_id INTEGER, PRIMARY KEY (date, task_id))`,
   // dow থাকলে প্রতি সপ্তাহে, date থাকলে শুধু ওই তারিখে
+  ...money.SCHEMA, ...job.SCHEMA,
   `CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, kind TEXT, dow INTEGER, date TEXT,
      start INTEGER, "end" INTEGER, travel INTEGER DEFAULT 0, note TEXT DEFAULT '', stop INTEGER DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS overrides (date TEXT, task_id INTEGER, start INTEGER, "end" INTEGER, PRIMARY KEY (date, task_id))`,
@@ -146,17 +75,12 @@ const SCHEMA = [
      pre INTEGER DEFAULT 0, started INTEGER DEFAULT 0, stopped INTEGER DEFAULT 0, nags INTEGER DEFAULT 0, next_at INTEGER,
      PRIMARY KEY (date, task_id))`,
 ];
-const q = (env, sql, ...a) => env.DB.prepare(sql).bind(...a);
-const all = async (env, sql, ...a) => (await q(env, sql, ...a).all()).results;
-const run = async (env, sql, ...a) => (await q(env, sql, ...a).run()).meta.changes;
-const setS = (env, k, v) => run(env, `INSERT INTO settings VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, String(v));
-const delS = (env, k) => run(env, `DELETE FROM settings WHERE k=?`, k);
 async function settings(env) {
-  const s = { lead: "30", morning: "420", night: "1375" };
+  const s = { lead: "30", morning: "420", night: "1375", money: "1", job: "1" };
   for (const r of await all(env, `SELECT k,v FROM settings`)) s[r.k] = r.v;
-  if (s.schema !== "2") { // কোড আপডেটের পর নতুন টেবিল নিজেই বানায়, আবার setup লাগে না
+  if (s.schema !== SCHEMA_V) { // কোড আপডেটের পর নতুন টেবিল নিজেই বানায়, আবার setup লাগে না
     await env.DB.batch(SCHEMA.map((x) => env.DB.prepare(x)));
-    await setS(env, "schema", s.schema = "2");
+    await setS(env, "schema", s.schema = SCHEMA_V);
   }
   return s;
 }
@@ -207,13 +131,6 @@ async function once(env, date, t, col, send) {
     if (!ok) await run(env, `UPDATE state SET ${col}=0 WHERE date=? AND task_id=?`, date, t.id);
   }
 }
-async function daily(env, s, key, date, send) {
-  if (s[key] === date) return;
-  await setS(env, key, date);
-  let ok = false;
-  try { ok = (await send()).ok; } finally { if (!ok) await setS(env, key, s[key] || ""); }
-}
-
 export async function tick(env) {
   const { date, min } = clock();
   const s = await settings(env);
@@ -222,6 +139,7 @@ export async function tick(env) {
   const chat = s.chat, off = !!s["off:" + date], lead = +s.lead;
   const tasks = await dayTasks(env, date);
 
+  await job.tick(env, s, chat, date, min);
   if (min >= +s.morning && min < +s.morning + 60)
     await daily(env, s, "morning_sent", date, () => say(env, chat, "🌅 <b>শুভ সকাল!</b>\n\n" + dayText(date, tasks, off)));
 
@@ -262,6 +180,7 @@ export async function tick(env) {
     await run(env, `DELETE FROM tasks WHERE date<?`, addDays(date, -KEEP_DAYS));
     return r;
   });
+  await money.tick(env, s, chat, date, min);
 }
 
 // ───────────── লেখা বানানো ─────────────
@@ -461,8 +380,6 @@ async function owedMenu(env) {
 }
 
 // ───────────── মাসের হিসাব ─────────────
-const monthTitle = (ym) => `${MONTHS[+ym.slice(5) - 1]} ${bn(ym.slice(0, 4))}`;
-const shiftMonth = (ym, n) => new Date(Date.UTC(+ym.slice(0, 4), +ym.slice(5) - 1 + n, 1)).toISOString().slice(0, 7);
 async function monthReport(env, ym) {
   const today = clock().date, cur = today.slice(0, 7);
   const rows = await all(env, `SELECT s.*, m.slot, m.mk_id, m.date AS linked, k.status AS mk_status FROM state s
@@ -599,21 +516,35 @@ async function settingsMsg(env, s) {
   return [`⚙️ <b>সেটিংস</b>\n\n⏳ আগে মনে করাই: <b>${bn(s.lead)} মিনিট</b>\n🌅 সকালের রুটিন: <b>${fmt(+s.morning)}</b>\n🌙 রাতের হিসাব: <b>${fmt(+s.night)}</b>` +
     `\n\n${age != null && age < 5 ? "🟢 রিমাইন্ডার ঠিকমতো চলছে" : "🔴 রিমাইন্ডার চলছে না! Cloudflare-এ Cron Trigger আছে কিনা দেখো।"}` +
     `\n\nসময় বদলাতে লেখো:\n<code>/morning 7:00am</code>\n<code>/night 10:55pm</code>`,
-  [[10, 15, 30, 45, 60].map((n) => btn((+s.lead === n ? "✔️ " : "") + bn(n), "lead", n))]];
+  [[10, 15, 30, 45, 60].map((n) => btn((+s.lead === n ? "✔️ " : "") + bn(n), "lead", n)),
+    [btn(`💰 টাকার রিমাইন্ডার: ${s.money === "1" ? "চালু ✅" : "বন্ধ ❌"}`, "sw", "money")],
+    [btn(`💼 জব রিমাইন্ডার: ${s.job === "1" ? "চালু ✅" : "বন্ধ ❌"}`, "sw", "job")]]];
 }
+
+const HELP = `কোনটা নিয়ে কাজ করবে?
+
+🗓 <b>রুটিন</b>: ক্লাস, দোকান, মেকআপ, মাসের হিসাব
+💰 <b>কাকিবো</b>: আয়, খরচ, ধার, এক্সপোর্ট
+💼 <b>জব</b>: প্রতিদিনের অ্যাপ্লাই
+
+💡 খরচ যেকোনো সময় সরাসরি লিখে দিলেই হয়: <code>চা ২০</code>`;
 
 async function onMessage(env, m) {
   const text = (m.text || "").trim(), chat = String(m.chat.id), s = await settings(env);
   if (text.startsWith("/start ") && text.slice(7).trim() === env.SETUP_KEY && m.chat.type === "private") {
     await setS(env, "chat", chat);
-    return say(env, chat, "✅ <b>বট তোমার সাথে যুক্ত হয়েছে!</b>\n\nএখন থেকে প্রতিটা কাজের আগে মনে করিয়ে দেব। নিচের বাটনগুলো দিয়ে রুটিন দেখা আর বদলানো যাবে।");
+    return nav(env, chat, "✅ <b>বট তোমার সাথে যুক্ত হয়েছে!</b>\n\n" + HELP, MAIN_KB);
   }
   if (chat !== s.chat) return; // অন্য কেউ মেসেজ দিলে চুপ
   const { date } = clock();
-  const menu = Object.values(B).includes(text) || text.startsWith("/");
+  const menu = [...Object.values(B), ...money.KEYS.flat(), HOME, ROUTINE_MENU, money.MENU, job.MENU].includes(text) || text.startsWith("/");
   if (menu) await delS(env, "pending");
 
-  if (text === B.today || text === "/today") return say(env, chat, dayText(date, await dayTasks(env, date), !!s["off:" + date]));
+  if (text === HOME || text === "/start" || text === "/menu") return nav(env, chat, HELP, MAIN_KB);
+  if (text === money.MENU) return nav(env, chat, await money.intro(env, date), MONEY_KB);
+  if (text === job.MENU) return say(env, chat, ...(await job.menu(env, date)));
+  if (money.KEYS.flat().includes(text)) return money.onKey(env, chat, text, date);
+  if (text === ROUTINE_MENU || text === B.today || text === "/today") return nav(env, chat, dayText(date, await dayTasks(env, date), !!s["off:" + date]), ROUTINE_KB);
   if (text === B.tomorrow) { const d = addDays(date, 1); return say(env, chat, dayText(d, await dayTasks(env, d), !!s["off:" + d])); }
   if (text === B.week) return say(env, chat, await weekText(env));
   if (text === B.month || text === "/month") return say(env, chat, ...(await monthReport(env, date.slice(0, 7))));
@@ -633,6 +564,7 @@ async function onMessage(env, m) {
   }
 
   const p = !menu && s.pending ? JSON.parse(s.pending) : null;
+  if (p?.type.startsWith("$")) return money.onAnswer(env, chat, p, text);
   if (p) {
     const r = parseRange(text, p.near);
     if (r.error) return say(env, chat, r.error);
@@ -642,7 +574,8 @@ async function onMessage(env, m) {
     await delS(env, "pending");
     return say(env, chat, out);
   }
-  return say(env, chat, "নিচের বাটনগুলো ব্যবহার করো 👇");
+  if (!menu && money.looksLikeMoney(text)) return money.quickAdd(env, chat, text, "expense", date);
+  return nav(env, chat, "বুঝিনি 🙂\n\n" + HELP, MAIN_KB);
 }
 
 async function onCallback(env, c) {
@@ -652,10 +585,16 @@ async function onCallback(env, c) {
   let toast;
   const edit = (text, rows) => tg(env, "editMessageText", {
     chat_id: chat, message_id: c.message.message_id, text, parse_mode: "HTML", reply_markup: { inline_keyboard: rows || [] } });
-  const ask = (p, text) => setS(env, "pending", JSON.stringify(p)).then(() => edit(text));
+  const ask = (p, text) => setPending(env, p).then(() => edit(text));
   const gone = () => edit("এই কাজটা আর রুটিনে নেই।");
 
-  if (op === "st") {
+  if (op.startsWith("$")) toast = await money.onButton(env, s, chat, op, a, edit);
+  else if (op === "j") toast = await job.onButton(env, s, a, edit);
+  else if (op === "sw") { // রিমাইন্ডার চালু/বন্ধ
+    s[a[0]] = s[a[0]] === "1" ? "0" : "1";
+    await setS(env, a[0], s[a[0]]);
+    await edit(...(await settingsMsg(env, s)));
+  } else if (op === "st") {
     const [date, id, what] = a, t = await findTask(env, date, id), now = clock();
     if (!t) await gone();
     else if (what === "snooze") {
@@ -775,6 +714,7 @@ async function setup(env, url) {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    env = { ...env, ORIGIN: url.origin };
     if (url.pathname === "/setup") {
       try { return await setup(env, url); } catch (e) { console.log(e.stack); return page(`<h2>❌ সমস্যা</h2><p>${esc(e.message)}</p>`, 500); }
     }
@@ -787,6 +727,7 @@ export default {
       } catch (e) { console.log(e.stack); }
       return new Response("ok"); // সবসময় ok, না হলে Telegram একই জিনিস বারবার পাঠায়
     }
+    if (url.pathname === "/print") return money.printPage(env, url);
     return page("<h2>রুটিন বট চলছে</h2>");
   },
   async scheduled(_ev, env) { await tick(env); },
