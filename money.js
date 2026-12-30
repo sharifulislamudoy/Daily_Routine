@@ -3,7 +3,6 @@ import {
   DAYS, addDays, all, bn, btn, clock, daily, dayTitle, dowOf, esc, isDate, monthTitle, run, say, sendFile, setPending, delS, sha, shiftMonth, short,
 } from "./lib.js";
 
-export const MENU = "💰 কাকিবো";
 const K = { out: "➖ খরচ", in: "➕ আয়", loan: "🤝 ধার", today: "📒 আজকের টাকা", month: "📈 মাসের খরচ", edit: "✏️ টাকার ভুল ঠিক", exp: "📤 এক্সপোর্ট", fix: "🔧 হাতের টাকা মিলাও" };
 export const KEYS = [[K.out, K.in], [K.loan, K.today], [K.month, K.edit], [K.exp, K.fix]];
 
@@ -23,7 +22,7 @@ const T = {
   adjust: { icon: "🔧", label: "মিলিয়ে ঠিক করা", sign: 1 }, // amount ঋণাত্মকও হতে পারে
 };
 const CAT = { need: "🍚 দরকারি", want: "🎮 শখ", learn: "📚 শেখা", sudden: "⚡ হঠাৎ" }; // কাকিবোর ৪ ভাগ
-const SLOTS = [660, 1020, 1380]; // সকাল ১১টা, বিকেল ৫টা, রাত ১১টা (৬ ঘণ্টা পরপর; শেষেরটা রাতের ফাইনাল হিসাব)
+const NIGHT = 1380; // রাত ১১টায় দিনের ফাইনাল হিসাব
 const SUM = `COALESCE(SUM(CASE WHEN type IN ('expense','lend','payback') THEN -amount ELSE amount END),0)`;
 
 export function tk(p, plain) {
@@ -93,7 +92,7 @@ const dayRows = (date) => {
 };
 const START = "💰 <b>কাকিবো শুরু করি!</b>\n\nএখন তোমার হাতে মোট কত টাকা আছে? শুধু সংখ্যাটা লিখে পাঠাও, যেমন: <code>5000</code>";
 
-export async function intro(env, date) {
+async function intro(env, date) {
   if (await started(env)) return (await dayText(env, date)) + "\n\n💡 খরচ হলে সাথে সাথে লিখে দাও: <code>চা ২০</code>\nআয় হলে সামনে + দাও: <code>+৫০০০ টিউশন</code>";
   await setPending(env, { type: "$bal", date });
   return START;
@@ -169,6 +168,9 @@ async function entryMenu(env, e) {
   return [`${T[e.type].icon} <b>${T[e.type].label}</b>: ${tk(e.amount)}${e.note ? `\n📝 ${esc(e.note)}` : ""}${e.cat ? `\n${CAT[e.cat]}` : ""}\n📅 ${dayTitle(e.date)}`, rows];
 }
 
+export async function onStart(env, chat, date) { // প্রথমবার হাতের টাকা জেনে নেয়
+  if (!(await started(env))) return say(env, chat, await intro(env, date));
+}
 export async function onKey(env, chat, text, date) {
   if (!(await started(env)) && text !== K.exp) return say(env, chat, await intro(env, date));
   if (text === K.out) return say(env, chat, await prompt(env, "expense", date));
@@ -267,11 +269,9 @@ export async function onButton(env, s, chat, op, a, edit) {
 // ───────────── রিমাইন্ডার ─────────────
 export async function tick(env, s, chat, date, min) {
   if (s.money !== "1") return;
-  for (const at of SLOTS) if (min >= at && min < at + 60) await daily(env, s, "money_" + at, date, async () => {
-    if (!(await started(env))) return at === SLOTS[0] ? say(env, chat, await intro(env, date)) : { ok: true };
-    const { by, list } = await dayData(env, date);
-    if (at !== SLOTS[2]) return say(env, chat, `💰 <b>কিছু খরচ বা আয় হয়েছে?</b>\n\nআজ এ পর্যন্ত খরচ: ${tk(by.expense || 0)}, আয়: ${tk(by.income || 0)}`,
-      [[btn("➖ হ্যাঁ, খরচ হয়েছে", "$add", "expense", date), btn("➕ হ্যাঁ, আয় হয়েছে", "$add", "income", date)], [btn("না, কিছু হয়নি", "$no")]]);
+  if (min >= NIGHT) await daily(env, s, "money_night", date, async () => {
+    if (!(await started(env))) return { ok: true };
+    const { list } = await dayData(env, date);
     const text = await dayText(env, date, "🌙 রাতের হিসাব:");
     const r = await say(env, chat, text + (list.length ? "\n\nসব ঠিক আছে?" : "\n\n⚠️ <b>আজ কিছুই লেখোনি।</b> ভুলে গেছ?"),
       [[btn("✅ ঠিক আছে, দিন শেষ", "$ok", date)], [btn("➖ খরচ বাদ গেছে", "$add", "expense", date), btn("➕ আয় বাদ গেছে", "$add", "income", date)], [btn("🔧 হাতে অন্য টাকা আছে", "$bal", date)]]);

@@ -1,8 +1,8 @@
-// 💼 জব: প্রতিদিন সকাল ৭টায় অ্যাপ্লাইয়ের রিমাইন্ডার। আসল কাজ আর হিসাব জব ট্র্যাকার অ্যাপে।
-import { addDays, all, bn, btn, clock, daily, esc, fmt, run, say, setS, delS, short } from "./lib.js";
+// 💼 জব: দিনে একবার, সকাল ৭টায় অ্যাপ্লাইয়ের কথা মনে করায়। আসল কাজ আর হিসাব জব ট্র্যাকার অ্যাপে।
+import { addDays, all, bn, btn, daily, esc, run, say, short } from "./lib.js";
 
 export const MENU = "💼 জব";
-const MORNING = 420, AGAIN = 980; // সকাল ৭:০০, আর উত্তর না দিলে বিকেল ৪:২০
+const MORNING = 420; // সকাল ৭:০০
 export const SCHEMA = [`CREATE TABLE IF NOT EXISTS jobdays (date TEXT PRIMARY KEY, answer TEXT)`];
 
 const answerOf = async (env, date) => (await all(env, `SELECT answer FROM jobdays WHERE date=?`, date))[0]?.answer;
@@ -32,7 +32,7 @@ async function status(env, date) {
 }
 function rows(env, date, answer) {
   const out = answer ? [[btn("↩️ উত্তর বদলাও", "j", date, "undo")]]
-    : [[btn("✅ অ্যাপ্লাই করেছি", "j", date, "done")], [btn("⏰ ১ ঘণ্টা পর", "j", date, "snooze"), btn("❌ আজ পারব না", "j", date, "no")]];
+    : [[btn("✅ অ্যাপ্লাই করেছি", "j", date, "done")], [btn("❌ আজ পারব না", "j", date, "no")]];
   if (appUrl(env)) out.push([{ text: "🌐 জব ট্র্যাকার খোলো", url: appUrl(env) }]);
   return out;
 }
@@ -50,25 +50,10 @@ export async function tick(env, s, chat, date, min) {
     if (st.answer) return { ok: true };
     return say(env, chat, `💼 <b>আজ একটা জবে অ্যাপ্লাই করো!</b>\n\n${st.text}\n\nকরার পর কোম্পানি, বেতন, লিংক জব ট্র্যাকারে লিখে রাখো।`, rows(env, date));
   });
-  const ask = async () => {
-    const st = await status(env, date);
-    return st.answer ? { ok: true } : say(env, chat, `💼 <b>আজকের জবটায় অ্যাপ্লাই করেছ?</b>\n\n${st.text}`, rows(env, date));
-  };
-  const [sd, sm] = (s.job_snooze || "").split("|");
-  if (sd === date) { if (min >= +sm) { await delS(env, "job_snooze"); await ask(); } }
-  else if (min >= AGAIN && min < AGAIN + 120) await daily(env, s, "job_pm", date, ask);
 }
 
 export async function onButton(env, s, [date, what], edit) {
-  if (what === "snooze") {
-    const now = clock(), at = now.min + 60;
-    if (date !== now.date || at >= 1430) return "আজ আর পেছানো যাবে না।";
-    await setS(env, "job_snooze", `${date}|${at}`);
-    await edit(`⏰ ঠিক আছে, ${fmt(at)}-এ আবার বলব।`, rows(env, date).slice(0, 1));
-    return;
-  }
   if (what === "undo") await run(env, `DELETE FROM jobdays WHERE date=?`, date);
   else if (what === "done" || what === "no") await setAnswer(env, date, what);
-  if (date === clock().date) await delS(env, "job_snooze");
   await edit(...(await menu(env, date)));
 }
